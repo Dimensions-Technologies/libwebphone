@@ -123,9 +123,21 @@ For the provided device kind attmpet to switch to the provided device id, updati
 > switch back to. The two ring outputs must be different devices: the device
 > `ringoutput` is currently using is left out of the `ringoutput2` list entirely,
 > and asking for it anyway rejects with an Error and emits
-> `mediaDevices.ring.output.secondary.error`. Moving `ringoutput` *onto* whatever
+> `mediaDevices.ring.output.secondary.error`. That check is made once any device
+> change queued ahead of it has finished, so a concurrent `ringoutput` change
+> cannot slip both onto one speaker. Moving `ringoutput` *onto* whatever
 > `ringoutput2` is using is allowed - the secondary gives way and resets itself to
-> `"none"`.
+> `"none"`, which is recorded in `ringoutput2.preferedDeviceIds` like any other
+> choice.
+
+> `ringoutput2` also rejects (and emits `mediaDevices.ring.output.secondary.error`)
+> when its `setSinkId()` fails, leaving the previous selection in place, and when
+> asked for any device other than `"none"` on a browser that cannot direct it
+> anywhere (`ringoutput2.enabled` false, or no `HTMLMediaElement.setSinkId`).
+
+> For the output kinds (`ringoutput`, `ringoutput2`, `audiooutput`) the device is
+> only moved to the front of `preferedDeviceIds` once its sink has actually moved;
+> a failed switch leaves the preferences as they were.
 
 > For `ringoutput` there are two places the device can be set, and this picks the
 > right one: where the AudioContext owns its own sink (Chrome/Edge 110+, see
@@ -145,6 +157,14 @@ For the provided device kind attmpet to switch to the provided device id, updati
 #### refreshAvailableDevices()
 
 Verify that all discovered devices are still conntect, remove any from the list that are not and add any newly connected device. If the active device is no longer connected will also automatically switch to the next connected prefered device.
+
+Refreshes are serialised with each other and with `changeDevice()`, including the output sink moves they make. As with `changeDevice()`, an output kind's selection is only updated once its sink has actually moved. These automatic switches are not recorded in `preferedDeviceIds`, so a preferred device that comes back still outranks the fallback and is switched back to.
+
+If an input device in use goes away and no replacement can be started - for example the last microphone is unplugged - `mediaDevices.audio.input.lost` (or `video.input.lost`) is emitted with the parameters of the track that was lost. `getUserMedia.error` is emitted for the failed replacement as usual, and the refresh still completes. If instead a switch to a newly connected, more preferred device fails while the device in use is still connected, nothing is lost: the selection goes back to that device, calls keep using it, and `input.lost` is not emitted.
+
+> Ring output selections that could not be applied at startup because that output
+> was audible at the time (ringing, or a ringtone, tone or loopback preview) are
+> applied as soon as it goes quiet.
 
 #### updateRenders()
 
@@ -237,7 +257,7 @@ Re-paint / update all render targets.
 | mediaDevices.ring.output.changed | preferedDevice                                                                        | Emitted when the ring output audio device is changed |
 | mediaDevices.ring.output.error   | error                                                                                  | Emitted when setSinkId() fails while switching the ring output device, whether it was called on the AudioContext or on the media element |
 | mediaDevices.ring.output.secondary.changed | preferedDevice                                                              | Emitted when the secondary ring output device is changed, including when it is set (or reset) back to `none` |
-| mediaDevices.ring.output.secondary.error | error                                                                         | Emitted when setSinkId() fails while switching the secondary ring output device, or when a change is refused because the requested device is already the primary ring output |
+| mediaDevices.ring.output.secondary.error | element, error, preferedDevice                                                | Emitted when setSinkId() fails while switching the secondary ring output device, or when a change is refused because the requested device is already the primary ring output or the browser cannot direct a secondary ring output. `element` is the `ringoutput2` media element and `preferedDevice` the device that was asked for. The element's own HTML `error` event is also forwarded under this name (see the note below) as element, event - so in either case the second argument is the cause |
 | mediaDevices.audio.output.changed | preferedDevice                                                                        | Emitted when the output audio device is changed |
 | mediaDevices.audio.output.error  | error (exception)                                                                     | Emitted when setSinkId() fails while switching the audio output device |
 | mediaDevices.{kind}.play.error   | element, error                                                                        | Emitted when `_startMediaElements()` cannot start a media element, usually the browser withholding playback until a user gesture. `{kind}` is one of `ring.output`, `ring.output.secondary`, `audio.output`, `audio.input` or `video.input` (e.g. `mediaDevices.ring.output.play.error`). Left unhandled this failed invisibly, which matters because in element mode lwpAudioContext routes ringtones through the ring output element - a blocked output element means a silent ring. The ring output element is skipped entirely where the AudioContext owns its own sink, since nothing is attached to it there |
@@ -246,7 +266,9 @@ Re-paint / update all render targets.
 | mediaDevices.audio.input.unmuted  | trackParameters (lwpUtil.trackParameters)                                             | Emitted when the input audio is unmuted         |
 | mediaDevices.video.input.unmuted  | trackParameters (lwpUtil.trackParameters)                                             | Emitted when the input audio is unmuted         |
 | mediaDevices.audio.input.changed  | newTrack (lwpUtil.trackParameters), previousTrack (lwpUtil.trackParameters)           | Emitted when the input audio device is changed  |
-| mediaDevices.video.input.changed  | newTrack (lwpUtil.trackParameters), previousTrack (lwpUtil.trackParameters)           | Emitted when the input video device is changed  |
+| mediaDevices.video.input.changed  | newTrack (lwpUtil.trackParameters), previousTrack (lwpUtil.trackParameters)           | Emitted when the input video device is changed. newTrack is null when "None" is selected |
+| mediaDevices.audio.input.lost     | lostTrack (lwpUtil.trackParameters)                                                   | Emitted by refreshAvailableDevices() when the audio input in use went away and no replacement could be started (e.g. the last microphone was unplugged). Not emitted while the previous device is still connected. lwpCall empties its sender (no renegotiation) so a replugged device reuses the same m-line |
+| mediaDevices.video.input.lost     | lostTrack (lwpUtil.trackParameters)                                                   | As audio.input.lost, for the video input        |
 | mediaDevices.audio.input.started  | trackParameters (lwpUtil.trackParameters)                                             | Emitted when the audio input is started         |
 | mediaDevices.video.input.started  | trackParameters (lwpUtil.trackParameters)                                             | Emitted when the video input is started         |
 | mediaDevices.audio.input.stopped  | trackParameters (lwpUtil.trackParameters)                                             | Emitted when the audio input is stopped         |
@@ -263,6 +285,7 @@ Re-paint / update all render targets.
 | audioContext.preview.loopback.started | Invokes startStreams()         |
 | audioContext.preview.loopback.stopped | Invokes stopStreams()          |
 | audioContext.started                  | Invokes \_startMediaElements() |
+| call.ringing.stopped, audioContext.ringtone.preview.stopped, audioContext.preview.tone.stopped, audioContext.preview.loopback.stopped | Applies any ring output selection held back at startup because the output was audible |
 | mediaDevices.streams.started          | Invokes updateRenders()        |
 | mediaDevices.streams.stop             | Invokes updateRenders()        |
 | mediaDevices.ring.output.changed      | Invokes updateRenders()        |

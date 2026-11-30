@@ -179,19 +179,28 @@ free one), since it was never a conference member.
 Mutes the currently-focused leg entirely - every other party stops hearing
 them, and so do you (their remote audio element is muted alongside
 disconnecting their contribution to the mix). They can still hear everyone
-else. No-ops if isActive() is false or the focused leg is already
-caller-muted.
+else. "Focused" means the leg that really is primary right now - no-ops
+while focus is outside the conference (e.g. on the "New Call"
+placeholder), as well as if isActive() is false or the focused leg is
+already caller-muted. A caller-muted leg also stays silent to any leg added
+to the conference afterwards.
+
+With the call's `useAudioContext` option, your own playback of the leg goes
+through [lwpAudioContext](lwpAudioContext.md) rather than its remote audio
+element, so muteCaller() only silences them for the other parties, not for
+you.
 
 #### unmuteCaller()
 
 Reverses muteCaller() for the currently-focused leg. No-ops if isActive() is
-false or the focused leg isn't currently caller-muted.
+false, focus is outside the conference, or the focused leg isn't currently
+caller-muted.
 
 #### isCallerMuted(call)
 
 | Name | Type    | Default                | Description                                         |
 | ---- | ------- | ----------------------- | ------------------------------------------------------ |
-| call | lwpCall | the current primary leg | Which leg to check; defaults to whichever is focused |
+| call | lwpCall | the current primary leg | Which leg to check; defaults to whichever is focused (false if focus is outside the conference) |
 
 Returns:
 
@@ -271,6 +280,12 @@ Split, this does not leave you actively connected to any party, and does
 not support removing just one participant while keeping the rest
 conferenced. No-ops if isActive() is false.
 
+The conference's shared mute (isMuted()) carries over to every leg: if you
+were muted in the conference, each call stays muted afterwards (its own
+mute()/isMuted() reflect it, and `call.muted` fires), and if you weren't,
+each is unmuted - rather than the calls going back to whatever mute state
+they had before the merge.
+
 canAdd()/canMerge() do not require the primary call to be unheld, so the
 same legs can be merged again directly after a split - addToConference()
 will unhold the primary itself if needed, the same way its own Unhold
@@ -289,7 +304,13 @@ If a party hangs up while conferencing (rather than the user splitting):
 - If at most one leg remains, the conference automatically collapses
   (`conference.split`, reason: "leg-ended") and, unlike a manual split, the
   survivor (if any) stays active rather than being held - there is no one
-  left to hold instead of.
+  left to hold instead of. Its original sender track is re-enabled (unless
+  the conference was held), and the conference's shared mute carries over
+  to it the same way as for split().
+
+Focus moving with a departing leg is done by
+[lwpCallList](lwpCallList.md).removeCall(), which hands primary to another
+remaining leg rather than to whichever call comes first in the list.
 
 #### endConference(reason)
 
@@ -331,7 +352,7 @@ of them are surviving as an ordinary call afterward.
 | conference.leg.removed        | call (lwpCall)                                  | Emitted when a leg is removed and the conference continues with the rest |
 | conference.split              | reason (string)                                 | Emitted once split() (or an automatic leg-ended collapse) has completed |
 | conference.ended              | reason (string)                                 | Emitted once endConference() has hung up every leg               |
-| conference.failed             | reason (string)                                 | Emitted when addToConference() could not complete, e.g. "no-microphone" |
+| conference.failed             | reason (string)                                 | Emitted when addToConference() could not complete: "unavailable" (no audio context/media devices), "missing-audio-track", "no-microphone", "state-changed" or "error" |
 | conference.hold                |                                                  | Emitted once hold() has placed every leg on hold           |
 | conference.unhold              |                                                  | Emitted once unhold() has resumed every leg                |
 | conference.leg.switched        | newPrimary (lwpCall), previousPrimary (lwpCall) | Emitted once switchLeg() (or a leg-ended reassignment) has changed which leg is primary |

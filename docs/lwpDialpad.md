@@ -251,6 +251,7 @@ Re-paint / update all render targets.
 | -------------------------------- | --------------------------------------------------------------------------------------- |
 | call.primary.transfer.collecting | Invokes the clear() method to reset the target and start collecting the transfer target |
 | call.primary.transfer.complete   | Invokes the clear() to clear the target now that the transfer is complete               |
+| call.primary.transfer.attended.collecting | Invokes the clear() method to reset the target and start collecting the attended transfer's consultation target |
 | callList.calls.changed           | Invokes updateRenders() to update the autoAction button                                 |
 
 ## Default Template

@@ -38,6 +38,13 @@ Two event package formats are supported per key via `eventType`:
   identity for the active dialog. If a monitored extension has more than one
   simultaneous dialog, the single most "active" one wins for status purposes,
   in priority order in-call > ringing > unknown > idle.
+  Dialog state is tracked per subscription: a `state="full"` document
+  replaces every dialog known for the key, while a `state="partial"` one only
+  updates the dialogs it lists (a dialog it leaves out is unchanged, and one
+  reported `terminated` is dropped). A document whose `version` is lower than
+  one already applied on the same subscription arrived out of order and is
+  ignored; the version is reset on every (re)subscribe, and documents without
+  a numeric `version` are always applied.
 - `"presence"` - simple `open`/`closed` presence, mapped to idle/in-call only
   (no ringing distinction, no call identity).
 
@@ -49,7 +56,7 @@ Returns:
 
 | Type    | Description                                       |
 | ------- | -------------------------------------------------- |
-| [object] | Every monitored key, in the shape described under [Default Template](#default-template) below, plus internal bookkeeping (`subscriber`, `timeoutHandle`) not meant for consumer use |
+| [object] | Every monitored key, in the shape described under [Default Template](#default-template) below, plus internal bookkeeping (`subscriber`, `timeoutHandle`, `dialogs`, `dialogInfoVersion`, ...) not meant for consumer use |
 
 #### getKey(id)
 

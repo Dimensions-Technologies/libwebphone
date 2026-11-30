@@ -420,6 +420,11 @@ export default class extends lwpRenderer {
     this._libwebphone.on("call.primary.transfer.complete", () => {
       this.clear();
     });
+    // Same as blind transfer's collecting state: start the consultation
+    // call's target from empty rather than whatever was left typed before.
+    this._libwebphone.on("call.primary.transfer.attended.collecting", () => {
+      this.clear();
+    });
 
     this._libwebphone.on("callList.calls.changed", () => {
       this.updateRenders();

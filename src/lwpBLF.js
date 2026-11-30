@@ -1,6 +1,5 @@
 "use strict";
 
-import * as JsSIP from "jssip";
 import JsSIPSubscriber from "jssip/lib/Subscriber";
 import lwpUtils from "./lwpUtils";
 import lwpRenderer from "./lwpRenderer";
@@ -55,6 +54,8 @@ export default class extends lwpRenderer {
             timeoutHandle: null,
             resubscribeAttempts: 0,
             resubscribeTimeoutHandle: null,
+            dialogs: {},
+            dialogInfoVersion: null,
         };
 
         this._keys.push(key);
@@ -129,6 +130,8 @@ export default class extends lwpRenderer {
                     timeoutHandle: null,
                     resubscribeAttempts: 0,
                     resubscribeTimeoutHandle: null,
+                    dialogs: {},
+                    dialogInfoVersion: null,
                 },
                 key
             );
@@ -181,6 +184,9 @@ export default class extends lwpRenderer {
         this._clearResubscribeTimeout(key);
         this._clearSubscriber(key);
         key.lastNotify = null;
+        // dialog-info versions and partial-state bookkeeping are per subscription (RFC 4235 3.1)
+        key.dialogs = {};
+        key.dialogInfoVersion = null;
 
         const userAgent = this._libwebphone.getUserAgent();
         if (!userAgent || !userAgent.isRegistered()) {
@@ -213,10 +219,10 @@ export default class extends lwpRenderer {
             key.lastNotify = new Date();
             key.resubscribeAttempts = 0; // any NOTIFY proves the subscription is alive; forgive past failures
 
+            // The body isn't logged: it carries the identities of both parties on the monitored extension's calls.
             console.log(`BLF [${key.id}]: NOTIFY received at`, key.lastNotify.toISOString());
             console.log(`BLF [${key.id}]: Content-Type:`, content_type);
             console.log(`BLF [${key.id}]: Is final:`, is_final);
-            console.log(`BLF [${key.id}]: Body:`, body);
 
             if (content_type && content_type.indexOf(key.acceptType) !== -1 && body) {
                 console.log(`BLF [${key.id}]: Parsing as ${key.eventType}`);
@@ -349,31 +355,73 @@ export default class extends lwpRenderer {
 
             const infoState = dialogInfoEl.getAttribute("state") || "full";
 
-            // "full" replaces all known dialog state; reset call info first
-            if (infoState === "full") {
-                key.callInfo = null;
+            // RFC 4235 3.1: version goes up by one with every document on a subscription, so a lower one is a
+            // NOTIFY that arrived late and must not overwrite newer state. The tracked version is reset on every
+            // (re)subscribe, where the server starts counting again. An equal version is a repeat and is
+            // reapplied harmlessly; a missing or non-numeric one can't be ordered, so it's applied as before.
+            const version = parseInt(dialogInfoEl.getAttribute("version"), 10);
+            if (!isNaN(version)) {
+                if (key.dialogInfoVersion !== null && version < key.dialogInfoVersion) {
+                    console.warn(`BLF [${key.id}]: Ignoring out-of-order dialog-info version ${version} (already at ${key.dialogInfoVersion})`);
+                    return;
+                }
+                key.dialogInfoVersion = version;
+            }
+
+            // A "full" document lists every dialog the extension has, so it replaces what we knew. A "partial" one
+            // only carries the dialogs that changed - one it leaves out is unchanged, not gone - so it's merged in.
+            if (infoState === "full" || !key.dialogs) {
+                key.dialogs = {};
             }
 
             const dialogs = getEls(xmlDoc, "dialog");
-
-            if (!dialogs.length) {
-                // No dialogs in a "full" document means the extension is idle
-                this._updateKeyInfo(key, "idle", null, forceEmit);
-                return;
-            }
-
-            // Priority: confirmed (incall=3) > early/trying (ringing=2) > unknown (1) > terminated (idle=0)
-            const statusPriority = { incall: 3, ringing: 2, unknown: 1, idle: 0 };
-            let bestStatus = "idle";
-            let bestCallInfo = null;
 
             for (let i = 0; i < dialogs.length; i++) {
                 const dialog = dialogs[i];
                 const stateEl = getEl(dialog, "state");
                 const dialogState = stateEl ? stateEl.textContent.toLowerCase() : "unknown";
+                const dialogKey = dialog.getAttribute("id") || dialog.getAttribute("call-id") || `index-${i}`;
 
+                if (dialogState === "terminated") {
+                    // Ended - no longer counts towards the key's status
+                    delete key.dialogs[dialogKey];
+                    continue;
+                }
+
+                const localEl = getEl(dialog, "local");
+                const remoteEl = getEl(dialog, "remote");
+                const localIdentityEl = localEl ? getEl(localEl, "identity") : null;
+                const remoteIdentityEl = remoteEl ? getEl(remoteEl, "identity") : null;
+                const localTargetEl = localEl ? getEl(localEl, "target") : null;
+                const remoteTargetEl = remoteEl ? getEl(remoteEl, "target") : null;
+
+                key.dialogs[dialogKey] = {
+                    direction: dialog.getAttribute("direction"),
+                    dialogId: dialog.getAttribute("id"),
+                    callId: dialog.getAttribute("call-id"),
+                    localTag: dialog.getAttribute("local-tag"),
+                    remoteTag: dialog.getAttribute("remote-tag"),
+                    dialogState,
+                    localDisplay: localIdentityEl ? localIdentityEl.getAttribute("display") : null,
+                    localIdentity: localIdentityEl ? localIdentityEl.textContent : null,
+                    localTargetUri: localTargetEl ? localTargetEl.getAttribute("uri") : null,
+                    remoteDisplay: remoteIdentityEl ? remoteIdentityEl.getAttribute("display") : null,
+                    remoteIdentity: remoteIdentityEl ? remoteIdentityEl.textContent : null,
+                    remoteTargetUri: remoteTargetEl ? remoteTargetEl.getAttribute("uri") : null,
+                };
+            }
+
+            // Status comes from every dialog still known, not just the ones in this document. No dialogs left
+            // means the extension is idle.
+            // Priority: confirmed (incall=3) > early/trying (ringing=2) > unknown (1)
+            const statusPriority = { incall: 3, ringing: 2, unknown: 1, idle: 0 };
+            let bestStatus = "idle";
+            let bestCallInfo = null;
+
+            Object.keys(key.dialogs).forEach((dialogKey) => {
+                const callInfo = key.dialogs[dialogKey];
                 let status;
-                switch (dialogState) {
+                switch (callInfo.dialogState) {
                     case "trying":
                     case "early":
                         status = "ringing";
@@ -381,39 +429,15 @@ export default class extends lwpRenderer {
                     case "confirmed":
                         status = "incall";
                         break;
-                    case "terminated":
-                        status = "idle";
-                        break;
                     default:
                         status = "unknown";
                 }
 
-                if ((statusPriority[status] !== undefined ? statusPriority[status] : 0) > (statusPriority[bestStatus] !== undefined ? statusPriority[bestStatus] : 0)) {
+                if (statusPriority[status] > statusPriority[bestStatus]) {
                     bestStatus = status;
-
-                    const localEl = getEl(dialog, "local");
-                    const remoteEl = getEl(dialog, "remote");
-                    const localIdentityEl = localEl ? getEl(localEl, "identity") : null;
-                    const remoteIdentityEl = remoteEl ? getEl(remoteEl, "identity") : null;
-                    const localTargetEl = localEl ? getEl(localEl, "target") : null;
-                    const remoteTargetEl = remoteEl ? getEl(remoteEl, "target") : null;
-
-                    bestCallInfo = {
-                        direction: dialog.getAttribute("direction"),
-                        dialogId: dialog.getAttribute("id"),
-                        callId: dialog.getAttribute("call-id"),
-                        localTag: dialog.getAttribute("local-tag"),
-                        remoteTag: dialog.getAttribute("remote-tag"),
-                        dialogState,
-                        localDisplay: localIdentityEl ? localIdentityEl.getAttribute("display") : null,
-                        localIdentity: localIdentityEl ? localIdentityEl.textContent : null,
-                        localTargetUri: localTargetEl ? localTargetEl.getAttribute("uri") : null,
-                        remoteDisplay: remoteIdentityEl ? remoteIdentityEl.getAttribute("display") : null,
-                        remoteIdentity: remoteIdentityEl ? remoteIdentityEl.textContent : null,
-                        remoteTargetUri: remoteTargetEl ? remoteTargetEl.getAttribute("uri") : null,
-                    };
+                    bestCallInfo = callInfo;
                 }
-            }
+            });
 
             this._updateKeyInfo(key, bestStatus, bestCallInfo, forceEmit);
         } catch (e) {
@@ -454,7 +478,7 @@ export default class extends lwpRenderer {
         key.status = status;
         key.callInfo = callInfo;
 
-        console.log(`BLF [${key.id}]: status=${status} callInfo=${JSON.stringify(callInfo)}`);
+        console.log(`BLF [${key.id}]: status=${status}`);
 
         if (statusChanged) {
             this._emit("key.status.updated", this, key);
