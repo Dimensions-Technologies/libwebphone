@@ -174,6 +174,14 @@ export default class extends lwpRenderer {
         return this._debug;
     }
 
+    getDebugIgnoredEvents() {
+        return this._config.debug_ignored_events.slice();
+    }
+
+    setDebugIgnoredEvents(events) {
+        this._config.debug_ignored_events = this._normalizeDebugIgnoredEvents(events);
+    }
+
     register() {
         if (this.isStarted()) {
             this._userAgent.register();
@@ -268,6 +276,11 @@ export default class extends lwpRenderer {
         } else {
             this._call(target, defaultOptions);
         }
+
+        // The id the resulting lwpCall will carry (lwpCall takes its id from
+        // session.data.lwpStreamId), so callers can recognise their own call
+        // when "call.created" fires.
+        return defaultOptions.data.lwpStreamId;
     }
 
     hangupAll() {
@@ -341,15 +354,16 @@ export default class extends lwpRenderer {
                 contact_uri: {}
             },
             debug: false,
-            debug_ignored_events: [
-                "timeupdate",
-                "render.rendered",
-                "durationchange",
-                "call.primary.update"
-            ]
+            debug_ignored_events: this._defaultDebugIgnoredEvents()
         };
 
         this._config = lwpUtils.merge(defaults, config);
+
+        // lodash's merge combines arrays index by index, so a host's list would
+        // only overwrite the first few defaults instead of replacing them.
+        if (config.debug_ignored_events !== undefined) {
+            this._config.debug_ignored_events = this._normalizeDebugIgnoredEvents(config.debug_ignored_events);
+        }
 
         this._sockets = [];
         this._userAgent = null;
@@ -586,6 +600,24 @@ export default class extends lwpRenderer {
     }
 
     /** Helper functions */
+
+    _defaultDebugIgnoredEvents() {
+        return [
+            "timeupdate",
+            "render.rendered",
+            "durationchange",
+            "call.primary.update"
+        ];
+    }
+
+    _normalizeDebugIgnoredEvents(events) {
+        if (Array.isArray(events)) {
+            return events.slice();
+        }
+
+        console.warn("libwebphone: debug_ignored_events must be an array, using the defaults");
+        return this._defaultDebugIgnoredEvents();
+    }
 
     _isDebugIgnoredEvent(event) {
         const ignored = this._config.debug_ignored_events;

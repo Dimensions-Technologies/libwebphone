@@ -52,14 +52,14 @@ export default class extends lwpRenderer {
   }
 
   holdConference() {
-    const conference = this._libwebphone.getConference();
+    const conference = this._getFocusedConference();
     if (conference) {
       conference.hold();
     }
   }
 
   unholdConference() {
-    const conference = this._libwebphone.getConference();
+    const conference = this._getFocusedConference();
     if (conference) {
       conference.unhold();
     }
@@ -136,8 +136,9 @@ export default class extends lwpRenderer {
    *      focus themselves. Clicked with nothing typed, this instead cancels
    *      back to state 1 (unholds, clears pending) - the same
    *      empty-target-means-abort convention transfer() uses.
-   *   3. Consultation call established, exactly one held/pending call
-   *      besides it -> complete the transfer via lwpCall.attendedTransfer().
+   *   3. Consultation call established, and the origin it was placed from
+   *      still held and pending -> complete the transfer via
+   *      lwpCall.attendedTransfer().
    */
   transferAttended() {
     const currentCall = this._getCall();
@@ -192,7 +193,7 @@ export default class extends lwpRenderer {
   }
 
   endConference() {
-    const conference = this._libwebphone.getConference();
+    const conference = this._getFocusedConference();
     if (conference) {
       conference.endConference();
     }
@@ -283,6 +284,7 @@ export default class extends lwpRenderer {
       renderTargets: [],
     };
     this._config = lwpUtils.merge(defaults, config);
+    this._pendingConsultCall = null;
   }
 
   _initEventBindings() {
@@ -344,6 +346,34 @@ export default class extends lwpRenderer {
       if (origin && origin.isAttendedTransferPending()) {
         origin.attendedTransferCancel();
       }
+
+      // The reverse: the origin itself ended while its transfer was still
+      // pending (the transferred party hung up). lwpCall.attendedTransfer()
+      // clears the pending flag before its own hangups, so a pending origin
+      // here never completed. Abandon the transfer rather than leave a
+      // consultation call pointing at a dead origin (and offering "Complete
+      // as Blind Transfer" against it), or a listener waiting to tag one.
+      if (call.isAttendedTransferPending()) {
+        this._clearPendingConsultCall(call);
+
+        const callList = this._libwebphone.getCallList();
+        if (callList) {
+          callList.getCalls().forEach((other) => {
+            if (other._attendedTransferOrigin === call) {
+              other._attendedTransferOrigin = null;
+            }
+          });
+        }
+
+        call.attendedTransferCancel(false);
+        this.updateRenders();
+      }
+    });
+
+    // Cancelled before a consultation call was placed (or while it was
+    // still being placed) - stop waiting to tag one.
+    this._libwebphone.on("call.transfer.attended.cancelled", (lwp, call) => {
+      this._clearPendingConsultCall(call);
     });
 
     this._libwebphone.on("conference.started", () => {
@@ -809,21 +839,46 @@ export default class extends lwpRenderer {
     return this._call;
   }
 
+  // The conference, but only while the primary call is one of its legs -
+  // the conference-wide actions are documented to no-op otherwise, the
+  // same way muteCaller()/unmuteCaller() already do.
+  _getFocusedConference() {
+    const currentCall = this._getCall();
+    if (!currentCall || !currentCall.isInConference()) {
+      return null;
+    }
+
+    return this._libwebphone.getConference();
+  }
+
+  // Drops the "call.created" listener _placeAttendedTransferCall() left
+  // waiting for its consultation call. With originCall, only if that's the
+  // origin it was placed for.
+  _clearPendingConsultCall(originCall = null) {
+    const pending = this._pendingConsultCall;
+    if (!pending || (originCall && pending.originCall !== originCall)) {
+      return;
+    }
+
+    this._libwebphone.off("call.created", pending.onCreated);
+    this._libwebphone.off("userAgent.call.failed", pending.onFailed);
+    this._pendingConsultCall = null;
+  }
+
   /**
-   * The single call eligible to be bridged to `currentCall` to complete an
-   * attended transfer - established, held, not in a conference, and not
-   * `currentCall` itself. Mirrors lwpConference._findAddCandidates()'s
-   * single-candidate convenience rule: with zero or more than one eligible
-   * call, returns null rather than guessing. Also requires `currentCall`
-   * itself to already be an established, non-conference consultation call -
-   * while it's still ringing there's no confirmed dialog yet for a REFER's
-   * Replaces header to reference, so completion isn't offered until it's
-   * actually been answered.
+   * The call to bridge to `currentCall` to complete an attended transfer -
+   * the pending origin `currentCall` was placed from as its consultation
+   * call (see _placeAttendedTransferCall()), provided that origin is still
+   * established, held, pending and not in a conference. Never any other
+   * held call: a held call that merely happens to be the only one isn't
+   * necessarily the one the user started the transfer from. Also requires
+   * `currentCall` itself to already be an established, non-conference
+   * consultation call - while it's still ringing there's no confirmed
+   * dialog yet for a REFER's Replaces header to reference, so completion
+   * isn't offered until it's actually been answered.
    */
   _findAttendedTransferTarget(currentCall) {
-    const callList = this._libwebphone.getCallList();
     if (
-      !callList ||
       !currentCall.hasSession() ||
       !currentCall.isEstablished() ||
       currentCall.isInConference()
@@ -831,17 +886,21 @@ export default class extends lwpRenderer {
       return null;
     }
 
-    const candidates = callList.getCalls().filter((call) => {
-      return (
-        call !== currentCall &&
-        call.hasSession() &&
-        call.isEstablished() &&
-        call.isOnHold() &&
-        !call.isInConference()
-      );
-    });
+    const origin = currentCall._attendedTransferOrigin;
 
-    return candidates.length === 1 ? candidates[0] : null;
+    if (
+      !origin ||
+      origin === currentCall ||
+      !origin.isAttendedTransferPending() ||
+      !origin.hasSession() ||
+      !origin.isEstablished() ||
+      !origin.isOnHold() ||
+      origin.isInConference()
+    ) {
+      return null;
+    }
+
+    return origin;
   }
 
   /**
@@ -864,21 +923,61 @@ export default class extends lwpRenderer {
     }
 
     // Links the call userAgent.call() is about to create back to
-    // originCall, purely so the "call.terminated" binding in
-    // _initEventBindings() can recognise it later as this transfer's
-    // consultation call (and not some unrelated call) if it ends before
-    // the transfer completes, and so transferAttendedToBlind() can find
-    // its way back to originCall. lwpCallList's own "call.created" binding
+    // originCall, so the "call.terminated" binding in _initEventBindings()
+    // can recognise it later as this transfer's consultation call (and not
+    // some unrelated call) if it ends before the transfer completes, and so
+    // _findAttendedTransferTarget()/transferAttendedToBlind() can find
+    // their way back to originCall. userAgent.call() creates the call only
+    // after the microphone is acquired, so other calls can be created in
+    // the meantime - only an outbound call with a session can be this
+    // dial's, which keeps an inbound call arriving in that window from
+    // being tagged (and later transferred to). The listener goes away as
+    // soon as the consultation call shows up, the dial fails, or the
+    // transfer is cancelled or its origin ends - see
+    // _clearPendingConsultCall(). lwpCallList's own "call.created" binding
     // (registered well before this one) promotes the new call to primary -
     // and renders it - before this listener's turn even runs, so the very
     // first render can't yet show the "Complete as Blind Transfer" button;
     // re-render explicitly right after linking to catch it up immediately
     // rather than leaving it to whatever unrelated event happens next.
-    this._libwebphone.once("call.created", (lwp, consultCall) => {
+    this._clearPendingConsultCall();
+
+    const onCreated = (lwp, consultCall) => {
+      if (
+        !consultCall.hasSession() ||
+        consultCall.getDirection() !== "originating"
+      ) {
+        return;
+      }
+
+      // userAgent.call() returns the id the new call will carry. When it is
+      // known, only that call is this dial's - another outbound call placed
+      // in the same window is not. (Without media devices the call is
+      // created before call() returns, so the id isn't known yet and the
+      // direction check above is all there is.)
+      const pending = this._pendingConsultCall;
+      if (pending && pending.callId && consultCall.getId() !== pending.callId) {
+        return;
+      }
+
+      this._clearPendingConsultCall();
+
+      if (!originCall.hasSession() || !originCall.isAttendedTransferPending()) {
+        return;
+      }
+
       consultCall._attendedTransferOrigin = originCall;
       this.updateRenders(consultCall);
-    });
+    };
+    const onFailed = () => {
+      this._clearPendingConsultCall(originCall);
+    };
 
-    userAgent.call(target);
+    const pending = { originCall, onCreated, onFailed, callId: null };
+    this._pendingConsultCall = pending;
+    this._libwebphone.on("call.created", onCreated);
+    this._libwebphone.on("userAgent.call.failed", onFailed);
+
+    pending.callId = userAgent.call(target) || null;
   }
 }

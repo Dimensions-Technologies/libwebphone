@@ -106,7 +106,11 @@ supported.
 If the callId matches a lwpCall instance that instance is removed from the call
 list. Additionally, if the removed call is currently the primary and another
 call exists in the list that has a session, the first occurance is promoted to
-the new primary.
+the new primary. The exception is a removed call that was a leg of an active
+[lwpConference](lwpConference.md): focus then goes to another remaining leg
+of that conference (just the primary flag - its media is already live, the
+same as lwpConference.switchLeg()), so the conference keeps focus instead of
+an unrelated call being promoted out from under it.
 
 #### updateRenders()
 

@@ -114,6 +114,8 @@ export default class extends lwpRenderer {
     this._previewAudio.oscillatorNode = null;
 
     this._emit("preview.tone.stopped", this);
+
+    this._applyDeferredRingOutputs();
   }
 
   togglePreviewTone() {
@@ -152,6 +154,8 @@ export default class extends lwpRenderer {
     this._previewAudio.loopbackDelayNode.disconnect();
 
     this._emit("preview.loopback.stopped", this);
+
+    this._applyDeferredRingOutputs();
   }
 
   togglePreviewLoopback() {
@@ -251,6 +255,10 @@ export default class extends lwpRenderer {
     }
 
     this.startAudioContext();
+
+    // Synchronously, inside the keypress that got us here: that gesture is
+    // what lets a paused element start.
+    this._claimTonesElement();
 
     // Taken from the node this connects to rather than from _tonesAudio
     // directly: nodes can only be connected within one context, and a
@@ -383,7 +391,10 @@ export default class extends lwpRenderer {
     }
 
     if (this._ringerAudio.calls.length == 0) {
-      this.stopAllRinging();
+      // Not stopAllRinging(): the last call leaving the queue is not a
+      // request to silence everything, so a preview the user started (in
+      // settings, say) is left alone.
+      this._stopAllRinging();
 
       return;
     }
@@ -392,7 +403,16 @@ export default class extends lwpRenderer {
     this._resettleRinging();
   }
 
+  // Silences the ring output: every ring, and a ringtone preview with them -
+  // a preview is ringer audio on the same device, and "stop all ringing"
+  // leaving one playing reads as the stop having failed.
   stopAllRinging() {
+    this.stopRingtonePreview();
+
+    this._stopAllRinging();
+  }
+
+  _stopAllRinging() {
     this._ringerAudio.calls = [];
 
     // Invalidates any _startRinging() still awaiting a resume/decode, so a
@@ -414,6 +434,10 @@ export default class extends lwpRenderer {
     // Warm the next ring's buffers, picking up any mid-ring selection.
     this._ensureRingtoneBuffer(this._config.channels.ringer.selected);
     this._prewarmAlertInfoRingtones();
+
+    // A ring output selection that was held back while this was ringing can
+    // be applied now that nothing is audible on it.
+    this._applyDeferredRingOutputs();
   }
 
   // The call waiting counterpart of startRinging(): the call is registered as
@@ -427,10 +451,6 @@ export default class extends lwpRenderer {
   // ringtone its own Alert-Info settled on when it arrived.
   startCallWaiting(requestId = null, ringtoneId = null) {
     this.startAudioContext();
-
-    if (this.isRingtonePreviewActive()) {
-      this.stopRingtonePreview();
-    }
 
     const settled =
       ringtoneId && this._findRingtone(ringtoneId)
@@ -450,6 +470,12 @@ export default class extends lwpRenderer {
       }));
 
       return;
+    }
+
+    // After the duplicate check, not before it: a repeat for a call already
+    // waiting changes nothing, so it has no business stopping a preview.
+    if (this.isRingtonePreviewActive()) {
+      this.stopRingtonePreview();
     }
 
     this._callWaitingLog("start", () => ({
@@ -654,6 +680,7 @@ export default class extends lwpRenderer {
         // As in _playCallWaitingBeep(): the resume may be what made the
         // direct leg usable, and the routing decision is cached.
         this._updateTonesRouting();
+        this._claimTonesElement();
 
         // Read after the resume settled, not before it - the clock has
         // moved on while it was suspended.
@@ -845,10 +872,7 @@ export default class extends lwpRenderer {
   // unset (meaning "whatever is selected") as well as where there is no
   // mapping at all - the two behave identically when a call arrives.
   getAlertInfoRingtone(key) {
-    const mappings = this._config.channels.ringer.alertInfo.mappings;
-    const normalized = this._normalizeAlertInfoKey(key);
-
-    return (normalized && mappings[normalized]) || null;
+    return this._mappedRingtone(this._normalizeAlertInfoKey(key));
   }
 
   // Maps an Alert-Info value to a ringtone, adding the mapping if it's new.
@@ -885,7 +909,15 @@ export default class extends lwpRenderer {
 
     alertInfo.mappings[normalized] = ringtone;
 
-    if (ringtone && alertInfo.prewarm) {
+    // This row's own preview was of what the key used to point at, and its
+    // button would otherwise go on saying "Stop" over the old ringtone.
+    if (this.isRingtonePreviewActive(normalized)) {
+      this.stopRingtonePreview();
+    }
+
+    // Gated as _prewarmAlertInfoRingtones() is: with Alert-Info disabled the
+    // prune below would drop the buffer again straight away.
+    if (ringtone && alertInfo.enabled && alertInfo.prewarm) {
       this._ensureRingtoneBuffer(ringtone);
     }
 
@@ -918,6 +950,11 @@ export default class extends lwpRenderer {
 
     delete alertInfo.mappings[normalized];
 
+    // Its row, Preview button and all, is about to disappear.
+    if (this.isRingtonePreviewActive(normalized)) {
+      this.stopRingtonePreview();
+    }
+
     this._pruneRingtoneBuffers();
 
     this._emit("channel.ringer.alertinfo.removed", this, normalized);
@@ -944,7 +981,7 @@ export default class extends lwpRenderer {
       return selected;
     }
 
-    const mapped = config.mappings[key];
+    const mapped = this._mappedRingtone(key);
 
     if (!mapped || !this._findRingtone(mapped)) {
       return selected;
@@ -1049,6 +1086,8 @@ export default class extends lwpRenderer {
 
     this._emit("ringtone.preview.stopped", this, source);
     this.updateRenders();
+
+    this._applyDeferredRingOutputs();
   }
 
   // The one call a preview button needs: pressing the control that started
@@ -1126,6 +1165,11 @@ export default class extends lwpRenderer {
     // promoting onto a split that is about to close.
     this._outputAudio.sinkChanging = true;
 
+    // Where it is headed, for _syncRingOutputSink(): `sinkId` alone would
+    // tell it nothing had been applied yet and send it after the same device
+    // a second time.
+    this._outputAudio.sinkTarget = sinkId;
+
     return Promise.resolve()
       .then(() => {
         return this._audioContext.setSinkId(sinkId);
@@ -1142,7 +1186,12 @@ export default class extends lwpRenderer {
         return true;
       })
       .finally(() => {
-        this._outputAudio.sinkChanging = false;
+        // Only this call's own target: a later set may already be in flight
+        // behind it, and while one is the guard stays up.
+        if (this._outputAudio.sinkTarget === sinkId) {
+          this._outputAudio.sinkTarget = null;
+          this._outputAudio.sinkChanging = false;
+        }
 
         // Again with the guard lifted: the call above ran while it still
         // applied, so any promotion it needed was deferred to here. Also
@@ -1246,7 +1295,15 @@ export default class extends lwpRenderer {
       if (!sections[config.section]) {
         // Announced rather than quietly falling back to the whole template,
         // which reads as the section name having been ignored.
-        this._emit("render.section.unknown", this, config.section);
+        //
+        // On a later tick: config.renderTargets are added from the
+        // constructor, before a host application has had the chance to
+        // attach a listener, so an event fired now would reach nobody.
+        const section = config.section;
+
+        setTimeout(() => {
+          this._emit("render.section.unknown", this, section);
+        }, 0);
       } else if (!config.template) {
         config = { ...config, template: sections[config.section] };
       }
@@ -1280,6 +1337,7 @@ export default class extends lwpRenderer {
         alertinfodefault: "Use selected ringtone",
         alertinfokey: "Alert-Info value",
         alertinfoinvalid: "Enter a valid Alert-Info value",
+        alertinfoduplicate: "That Alert-Info value already has a ringtone",
         alertinfoadd: "Add",
         alertinforemove: "Remove",
         tonesvolume: "Tones Volume",
@@ -1321,9 +1379,11 @@ export default class extends lwpRenderer {
           // channel's own `show` (the ringing volume control) so a host app
           // can render its volume mixer in one place and the ringtones in
           // another - which is what the test harness does.
-          ringtones: {
-            show: true,
-          },
+          //
+          // `show` is deliberately absent: left unset it follows
+          // `channels.ringer.show`, which is what gated the selector before
+          // it had a flag of its own - see _normalizeRingtonesConfig().
+          ringtones: {},
           // Per-Alert-Info ringtones: an inbound INVITE carrying a matching
           // Alert-Info header rings with its own ringtone instead of
           // `selected`. See getRingtoneForAlertInfo().
@@ -1509,6 +1569,18 @@ export default class extends lwpRenderer {
       volumeMax: 100,
       volumeMin: 0,
     };
+
+    // Copied before the merge, which writes into `defaults` itself: an
+    // explicit null for either of these overwrites the subtree, and "not set"
+    // is what a null most plausibly means - see _normalizeAlertInfoConfig()
+    // and _normalizeCallWaitingConfig().
+    const fallbacks = {
+      alertInfo: lwpUtils.merge({}, defaults.channels.ringer.alertInfo),
+      callWaiting: lwpUtils.merge({}, defaults.channels.ringer.callWaiting),
+    };
+
+    this._warnLegacyRingerConfig(config);
+
     this._config = lwpUtils.merge(defaults, config);
 
     // lwpUtils.merge overwrites with an explicit `null` (unlike `undefined`,
@@ -1527,8 +1599,8 @@ export default class extends lwpRenderer {
     }
 
     this._normalizeRingtonesConfig();
-    this._normalizeAlertInfoConfig();
-    this._normalizeCallWaitingConfig();
+    this._normalizeAlertInfoConfig(fallbacks.alertInfo);
+    this._normalizeCallWaitingConfig(fallbacks.callWaiting);
 
     this._audioContext = this._shimAudioContext();
   }
@@ -1600,6 +1672,10 @@ export default class extends lwpRenderer {
     // Whether a setSinkId on the shared context is still in flight, and so
     // whether `sinkId` above can be trusted - see _ensureTonesContext().
     this._outputAudio.sinkChanging = false;
+
+    // The sink the latest setRingOutputSinkId() is moving to, until it
+    // settles - see _syncRingOutputSink().
+    this._outputAudio.sinkTarget = null;
 
     // Created in both modes: getDestinationStream() is public API a host app
     // may be tapping. In context-sink mode nothing plays it, so it is only a
@@ -1741,8 +1817,7 @@ export default class extends lwpRenderer {
       : null;
 
     if (speakerElement) {
-      speakerElement.srcObject = this._outputAudio.tonesDestinationStream.stream;
-      speakerElement.volume = this._tonesMasterVolume();
+      this._attachTonesElement(speakerElement);
 
       // A repoint can leave the element paused. Only on a rebuild, though:
       // at construction there has been no gesture to play it with, and
@@ -2148,14 +2223,12 @@ export default class extends lwpRenderer {
       this._audioContext.onstatechange = this._onAudioContextStateChange;
     }
 
-    this._libwebphone.on("audioContext.channel.master.volume", (lwp, audioContext, volume) => {
-      const mediaDevices = this._libwebphone.getMediaDevices();
-      if (mediaDevices) {
-        const speakerElement = mediaDevices.getMediaElement("audiooutput");
-        if (speakerElement) {
-          speakerElement.volume = volume;
-        }
-      }
+    this._libwebphone.on("audioContext.channel.master.volume", () => {
+      // Nothing to write to the audiooutput element here: changeVolume()
+      // does that itself, via _syncTonesMasterVolume(), which also honours
+      // `channels.tones.connectToMaster` - a raw copy of the master level
+      // here would not.
+      //
       // The secondary ring output bypasses masterGain, so its stand-in for it
       // has to be moved by hand - see _secondaryRingVolume().
       if (this.isSecondaryRingOutputEnabled()) {
@@ -2211,6 +2284,7 @@ export default class extends lwpRenderer {
         alertinfodefault: "libwebphone:audioContext.alertinfodefault",
         alertinfokey: "libwebphone:audioContext.alertinfokey",
         alertinfoinvalid: "libwebphone:audioContext.alertinfoinvalid",
+        alertinfoduplicate: "libwebphone:audioContext.alertinfoduplicate",
         alertinfoadd: "libwebphone:audioContext.alertinfoadd",
         alertinforemove: "libwebphone:audioContext.alertinforemove",
         tonesvolume: "libwebphone:audioContext.tonesvolume",
@@ -2338,20 +2412,36 @@ export default class extends lwpRenderer {
               // empty value it normalises to.
               keyElement.value = keyElement.value.trim();
 
-              // No need to clear the inputs afterwards: adding re-renders the
-              // target, and a rejected key (empty, or a ringtone that doesn't
-              // resolve) is better left in place for the user to correct.
-              const added = this.setAlertInfoRingtone(
-                keyElement.value,
-                ringtoneElement.value
+              // This row adds; it does not edit. setAlertInfoRingtone() would
+              // happily repoint a key that is already mapped - a built-in one
+              // included - and the existing row is where that belongs, so a
+              // key that already has one is refused here rather than
+              // silently overwriting it.
+              const duplicate = this._hasAlertInfoMapping(
+                this._normalizeAlertInfoKey(keyElement.value)
               );
+
+              // No need to clear the inputs afterwards: adding re-renders the
+              // target, and a rejected key (empty, already mapped, or a
+              // ringtone that doesn't resolve) is better left in place for the
+              // user to correct.
+              const added =
+                !duplicate &&
+                this.setAlertInfoRingtone(
+                  keyElement.value,
+                  ringtoneElement.value
+                );
 
               // Nothing happened and nothing re-rendered, so say so through
               // the input's own validity state rather than a message element
               // the host never asked for. Deliberately not the `required`
               // attribute: this template can be rendered inside a host's own
               // <form>, and an empty box here must not block that form.
-              this._setAlertInfoKeyValidity(keyElement, added ? null : render);
+              this._setAlertInfoKeyValidity(
+                keyElement,
+                added ? null : render,
+                duplicate ? "alertinfoduplicate" : "alertinfoinvalid"
+              );
 
               if (!added && typeof keyElement.reportValidity == "function") {
                 keyElement.reportValidity();
@@ -2766,7 +2856,10 @@ export default class extends lwpRenderer {
     data.volume.max = this._config.volumeMax;
     data.volume.min = this._config.volumeMin;
 
-    data.ringtones = this.getRingtones().map((ringtone) => {
+    // Read once per render and shared with every Alert-Info row below.
+    const ringtones = this.getRingtones();
+
+    data.ringtones = ringtones.map((ringtone) => {
       return {
         id: ringtone.id,
         name: ringtone.name,
@@ -2777,7 +2870,7 @@ export default class extends lwpRenderer {
     // The selector's own preview, not any preview - a preview started from an
     // Alert-Info row leaves this false.
     data.ringtonePreviewActive = this.isRingtonePreviewActive(null);
-    data.alertInfo = this._renderAlertInfoData();
+    data.alertInfo = this._renderAlertInfoData(ringtones);
 
     // Read live rather than from the cloned config the render was built with
     // (see _renderConfigData) - that is a snapshot, so a toggle or an
@@ -2811,8 +2904,10 @@ export default class extends lwpRenderer {
   // host app declared built-in - falls into `custom`, where only genuinely
   // custom entries offer a remove button. Matching itself doesn't know the
   // difference (see _matchAlertInfoKey), this is presentation only.
-  _renderAlertInfoData() {
-    const ringtones = this.getRingtones();
+  //
+  // `ringtones` is the getRingtones() list _renderData() already read, rather
+  // than each row (and the add row) reading it again.
+  _renderAlertInfoData(ringtones = this.getRingtones()) {
     const mappings = this.getAlertInfoMappings().map((mapping) => {
       return {
         key: mapping.key,
@@ -2823,6 +2918,8 @@ export default class extends lwpRenderer {
         // happens to be the one playing - rows sharing a ringtone would
         // otherwise all show themselves as playing.
         previewing: this.isRingtonePreviewActive(mapping.key),
+        // Per row only for the `selected` flag, which is the one thing that
+        // differs between them.
         ringtones: ringtones.map((ringtone) => {
           return {
             id: ringtone.id,
@@ -3151,7 +3248,7 @@ export default class extends lwpRenderer {
       return;
     }
 
-    const direct = this._tonesRouteDirect();
+    let direct = this._tonesRouteDirect();
 
     // The route being the slow one is the whole reason a context of its own
     // exists, so this is where it gets created - not on a keypress, which was
@@ -3164,6 +3261,16 @@ export default class extends lwpRenderer {
     // failed against this selection, so a false route cannot spin here.
     if (!direct) {
       this._ensureTonesContext();
+    }
+
+    // The element route needs an element. Without one (no setSinkId, as on
+    // iOS Safari, or `mediaDevices.audiooutput.enabled: false`) it reaches
+    // nothing, and the direct leg is the only way the tones are heard at all
+    // - even if that is the ring device, which beats silence. Decided after
+    // the promotion above, not instead of it: a promoted context still gets
+    // them onto the default speaker once it lands, and is direct by then.
+    if (!direct && !this._getSpeakerElement()) {
+      direct = true;
     }
 
     if (this._outputAudio.tonesUsingDirect === direct) {
@@ -3204,11 +3311,6 @@ export default class extends lwpRenderer {
     }
   }
 
-  // The tones channel never passes through masterGain (it has a route to the
-  // speaker of its own), so the master level reaches it only by being applied
-  // by hand - to the element on one route, to the direct leg's gain on the
-  // other. Without this a mid-session master change moves everything except
-  // keypress feedback, the call waiting beep and the auto-answer warning.
   // The master level as it applies to the tones channel. The channel has its
   // own route to the speaker rather than passing through masterGain, so
   // `connectToMaster` is honoured here instead of by a connection - the same
@@ -3219,6 +3321,13 @@ export default class extends lwpRenderer {
       : 1.0;
   }
 
+  // The tones channel never passes through masterGain, so the master level
+  // reaches it only by being applied by hand - to the element on one route,
+  // to the direct leg's gain on the other. Without this a mid-session master
+  // change moves everything except keypress feedback and the beeps.
+  //
+  // The one place that level is written. Read fresh from config every time
+  // rather than mirrored, so there is no copy of it to drift.
   _syncTonesMasterVolume() {
     const volume = this._tonesMasterVolume();
 
@@ -3226,13 +3335,77 @@ export default class extends lwpRenderer {
       this._setToneRouteGain(this._outputAudio.tonesDirectGain, volume);
     }
 
-    const mediaDevices = this._libwebphone.getMediaDevices();
-    const element = mediaDevices
-      ? mediaDevices.getMediaElement("audiooutput")
-      : null;
+    const element = this._getSpeakerElement();
 
     if (element) {
       element.volume = volume;
+    }
+  }
+
+  _getSpeakerElement() {
+    const mediaDevices = this._libwebphone.getMediaDevices();
+
+    return (
+      (mediaDevices ? mediaDevices.getMediaElement("audiooutput") : null) ||
+      null
+    );
+  }
+
+  // Points the speaker element at the tones stream, at the tones' level.
+  _attachTonesElement(element) {
+    element.srcObject = this._outputAudio.tonesDestinationStream.stream;
+    element.volume = this._tonesMasterVolume();
+  }
+
+  // Makes sure the element route can carry what is about to be played on
+  // it. Called just before each tone or beep, because the element is not
+  // ours alone: anything else on the page can pause it (a host tidying up
+  // after a call does exactly that) or point it at another stream, and
+  // either is silence that scheduling a tone cannot see. Restored here, at
+  // the point it matters, rather than watched for.
+  //
+  // Only on the element route. On the direct one the element carries
+  // nothing audible, and starting it would only put a playing-audio
+  // indicator back on a tab that someone deliberately silenced.
+  _claimTonesElement() {
+    if (
+      this._outputAudio.tonesUsingDirect ||
+      !this._outputAudio.tonesDestinationStream
+    ) {
+      return;
+    }
+
+    const element = this._getSpeakerElement();
+
+    if (!element) {
+      return;
+    }
+
+    if (element.srcObject !== this._outputAudio.tonesDestinationStream.stream) {
+      this._attachTonesElement(element);
+    }
+
+    if (!element.paused) {
+      return;
+    }
+
+    // Called synchronously rather than from a promise chain, so that from
+    // playTones() it is still inside the keypress - the gesture a paused
+    // element needs to be allowed to start.
+    let playing;
+
+    try {
+      playing = element.play();
+    } catch (error) {
+      this._emit("tones.element.play.error", this, error);
+
+      return;
+    }
+
+    if (playing && typeof playing.catch == "function") {
+      playing.catch((error) => {
+        this._emit("tones.element.play.error", this, error);
+      });
     }
   }
 
@@ -3280,9 +3453,17 @@ export default class extends lwpRenderer {
 
     const preferedDevice = mediaDevices.getPreferedDevice("ringoutput");
 
+    // Compared against where a set still in flight is taking the sink, not
+    // only where it already is: at startup lwpMediaDevices' own apply is
+    // usually still pending when "devices.loaded" brings us here.
+    const current =
+      this._outputAudio.sinkTarget !== null
+        ? this._outputAudio.sinkTarget
+        : this._outputAudio.sinkId;
+
     if (
       !preferedDevice ||
-      this._normalizeSinkId(preferedDevice.id) == this._outputAudio.sinkId
+      this._normalizeSinkId(preferedDevice.id) == current
     ) {
       return;
     }
@@ -3290,6 +3471,38 @@ export default class extends lwpRenderer {
     this.setRingOutputSinkId(preferedDevice.id).catch((error) => {
       this._emit("sink.error", this, error);
     });
+  }
+
+  // Once nothing is playing on the ring output: re-syncs the context-mode
+  // ring sink (_syncRingOutputSink() leaves it alone mid-ring) and has
+  // lwpMediaDevices apply any selection it held back while the output was
+  // audible (element mode and the secondary included). lwpMediaDevices also
+  // does that on call ringing/preview stop events, but ringing a host starts
+  // and stops directly here emits none of those.
+  //
+  // On a later tick so that whatever stopped the sound has finished:
+  // startRinging() stops a preview on its way to starting the ring, which
+  // must not read as idle.
+  _applyDeferredRingOutputs() {
+    setTimeout(() => {
+      if (
+        this.isRinging() ||
+        this.isRingtonePreviewActive() ||
+        this.isPreviewToneActive() ||
+        this.isPreviewLoopbackActive()
+      ) {
+        return;
+      }
+
+      this._syncRingOutputSink();
+
+      const mediaDevices = this._libwebphone.getMediaDevices();
+      if (mediaDevices) {
+        // Takes the device-change lock and re-checks audibility itself; a
+        // failed sink move is reported through that kind's own error event.
+        mediaDevices._applyDeferredOutputDevices().catch(() => {});
+      }
+    }, 0);
   }
 
   // Decodes a ringtone to an AudioBuffer, memoised per id. Resolves to null
@@ -3319,7 +3532,12 @@ export default class extends lwpRenderer {
       .catch((error) => {
         // Drop the failed entry so a later ring retries, rather than one
         // transient failure making this ringtone unplayable for the session.
-        delete this._ringerAudio.buffers[id];
+        // Only if the slot still holds this attempt, though: a prune may have
+        // emptied it meanwhile and a newer decode taken it over, and that
+        // one is not ours to throw away.
+        if (this._ringerAudio.buffers[id] === decoding) {
+          delete this._ringerAudio.buffers[id];
+        }
 
         this._emit("ringtone.decode.error", this, error);
 
@@ -3816,6 +4034,7 @@ export default class extends lwpRenderer {
       // can be one step behind here the same way it is in
       // startAudioContext().
       this._updateTonesRouting();
+      this._claimTonesElement();
 
       const config = this._config.channels.ringer.callWaiting;
       // Read after the resume settled, not before it - the clock has moved on.
@@ -3866,45 +4085,105 @@ export default class extends lwpRenderer {
     });
   }
 
-  // Brings whatever survived the config merge into a shape the beep can be
-  // built from without throwing - an unknown oscillator type or a NaN
-  // frequency would take out the tone entirely, and there is no fallback.
   // The ringtones section's own gate. Unlike `alertInfo` and `callWaiting`
-  // below, an unusable value falls back to *shown* rather than hidden: those
-  // two carry behaviour, so refusing to enable what couldn't be parsed is the
-  // safe answer, whereas this is only a display gate whose default is true -
-  // and hiding it would take the ringtone selector, the preview button and
-  // the Alert-Info mappings with it, silently. Same reasoning as `selected`
-  // in _initProperties(): a bad value falls back to the default, it doesn't
+  // below, an unusable value falls back to the default rather than hidden:
+  // those two carry behaviour, so refusing to enable what couldn't be parsed
+  // is the safe answer, whereas this is only a display gate - and hiding it
+  // would take the ringtone selector, the preview button and the Alert-Info
+  // mappings with it, silently. Same reasoning as `selected` in
+  // _initProperties(): a bad value falls back to the default, it doesn't
   // switch the feature off.
+  //
+  // The default is `channels.ringer.show`, not a fixed true. Before this flag
+  // existed the selector sat under that one, so a host that hid it with
+  // `ringer.show: false` keeps it hidden without having to learn the new key.
   _normalizeRingtonesConfig() {
     const ringer = this._config.channels.ringer;
 
     // As with `files` and `alertInfo`: lwpUtils.merge overwrites with an
     // explicit null, and the template reads `ringtones.show` through it.
     if (!ringer.ringtones || typeof ringer.ringtones != "object") {
-      ringer.ringtones = { show: true };
+      ringer.ringtones = {};
     }
 
     // An object carrying no `show` of its own means the default too, not
     // hidden - the same fallback as above, reached by a host replacing the
     // subtree with a partial object rather than with a bad value.
     ringer.ringtones.show =
-      ringer.ringtones.show === undefined ? true : !!ringer.ringtones.show;
+      ringer.ringtones.show === undefined || ringer.ringtones.show === null
+        ? !!ringer.show
+        : !!ringer.ringtones.show;
   }
 
-  _normalizeCallWaitingConfig() {
+  // A one-time warning for the ringer settings the tone generator used to
+  // read. Ringing has been a decoded ringtone since, so these do nothing -
+  // and since they merge in without complaint, a host still passing them
+  // would otherwise never find out.
+  _warnLegacyRingerConfig(config) {
+    const ringer =
+      config && config.channels && config.channels.ringer
+        ? config.channels.ringer
+        : null;
+
+    if (!ringer || typeof ringer != "object") {
+      return;
+    }
+
+    const legacy = ["onTime", "offTime", "carrier", "modulator"].filter(
+      (key) => {
+        return Object.prototype.hasOwnProperty.call(ringer, key);
+      }
+    );
+
+    if (legacy.length > 0) {
+      console.warn(
+        "[lwpAudioContext] channels.ringer." +
+          legacy.join(", channels.ringer.") +
+          " no longer have any effect: ringing plays a ringtone from" +
+          " channels.ringer.files (see channels.ringer.selected) instead of" +
+          " a generated cadence"
+      );
+    }
+  }
+
+  // A number, or NaN for anything that isn't one. Number() alone reads null,
+  // "" and whitespace as 0, which passes every range check below - a
+  // `volume: null` would mute the beep and a cleared input would set the
+  // smallest interval, where both mean "nothing given".
+  _parseNumber(value) {
+    if (typeof value == "number") {
+      return value;
+    }
+
+    if (typeof value == "string" && value.trim() !== "") {
+      return Number(value);
+    }
+
+    return NaN;
+  }
+
+  // Brings whatever survived the config merge into a shape the beep can be
+  // built from without throwing - an unknown oscillator type or a NaN
+  // frequency would take out the tone entirely, and there is no fallback.
+  //
+  // `defaults` is the default subtree, copied before the merge.
+  _normalizeCallWaitingConfig(defaults = {}) {
     const ringer = this._config.channels.ringer;
 
-    // As with `files` and `alertInfo`: lwpUtils.merge overwrites with an
-    // explicit null, and everything below assumes an object.
-    if (!ringer.callWaiting || typeof ringer.callWaiting != "object") {
+    // lwpUtils.merge overwrites with an explicit null, and everything below
+    // assumes an object. A null is "not set", so it gets the defaults - not
+    // the feature switched off, which would also stop a second call ringing
+    // (it is presented silently instead). Anything else that isn't an object
+    // is a value nobody can read a meaning into, and stays off.
+    if (ringer.callWaiting === null || ringer.callWaiting === undefined) {
+      ringer.callWaiting = defaults;
+    } else if (typeof ringer.callWaiting != "object") {
       ringer.callWaiting = { enabled: false, show: false };
     }
 
     const callWaiting = ringer.callWaiting;
     const number = (value, fallback, min = 0) => {
-      value = Number(value);
+      value = this._parseNumber(value);
 
       return isFinite(value) && value >= min ? value : fallback;
     };
@@ -3941,10 +4220,12 @@ export default class extends lwpRenderer {
   _clampCallWaitingInterval(seconds, fallback) {
     const callWaiting = this._config.channels.ringer.callWaiting;
 
-    let value = Number(seconds);
+    // Not Number(): that reads a cleared input ("") as 0, which would clamp
+    // to intervalMin rather than leaving the interval alone.
+    let value = this._parseNumber(seconds);
 
     if (!isFinite(value)) {
-      value = Number(fallback);
+      value = this._parseNumber(fallback);
     }
 
     if (!isFinite(value)) {
@@ -3968,11 +4249,18 @@ export default class extends lwpRenderer {
   // every key normalized, and no mapping left pointing at a ringtone that
   // isn't in `files`. Runs before _ringerAudio exists, so it can't decode
   // anything - prewarming happens in _initRingAudio().
-  _normalizeAlertInfoConfig() {
+  //
+  // `defaults` is the default subtree, copied before the merge.
+  _normalizeAlertInfoConfig(defaults = {}) {
     const ringer = this._config.channels.ringer;
 
     // As with `files` above: lwpUtils.merge overwrites with an explicit null.
-    if (!ringer.alertInfo || typeof ringer.alertInfo != "object") {
+    // A null is "not set", so it gets the defaults rather than emptying the
+    // mappings and switching the feature off; anything else that isn't an
+    // object can't be read as either, and stays off.
+    if (ringer.alertInfo === null || ringer.alertInfo === undefined) {
+      ringer.alertInfo = defaults;
+    } else if (typeof ringer.alertInfo != "object") {
       ringer.alertInfo = { enabled: false, show: false };
     }
 
@@ -4011,6 +4299,22 @@ export default class extends lwpRenderer {
       }
 
       const ringtone = alertInfo.mappings[key];
+
+      // An id that doesn't resolve is ignored, as setAlertInfoRingtone()
+      // refuses it - but the key is kept, unset, rather than dropped: it is
+      // most likely a stored mapping whose ringtone has since left `files`,
+      // and losing the row would lose the key from whatever the host saves
+      // next. Said out loud, since nothing else would.
+      if (ringtone && !this._findRingtone(ringtone)) {
+        console.warn(
+          '[lwpAudioContext] channels.ringer.alertInfo.mappings["' +
+            normalized +
+            '"]: ringtone "' +
+            ringtone +
+            '" is not in channels.ringer.files, so it falls back to the' +
+            " selected ringtone"
+        );
+      }
 
       mappings[normalized] =
         ringtone && this._findRingtone(ringtone) ? ringtone : null;
@@ -4061,6 +4365,28 @@ export default class extends lwpRenderer {
     return normalized || null;
   }
 
+  // Own properties only. `mappings` is a plain object, so an indexed read of a
+  // key like "constructor" or "toString" would otherwise find
+  // Object.prototype's and hand back a function as a ringtone id.
+  _hasAlertInfoMapping(normalized) {
+    return (
+      !!normalized &&
+      Object.prototype.hasOwnProperty.call(
+        this._config.channels.ringer.alertInfo.mappings,
+        normalized
+      )
+    );
+  }
+
+  // The ringtone id an already-normalized key maps to, or null.
+  _mappedRingtone(normalized) {
+    if (!this._hasAlertInfoMapping(normalized)) {
+      return null;
+    }
+
+    return this._config.channels.ringer.alertInfo.mappings[normalized] || null;
+  }
+
   _isBuiltinAlertInfoKey(key) {
     const normalized = this._normalizeAlertInfoKey(key);
 
@@ -4071,16 +4397,16 @@ export default class extends lwpRenderer {
   }
 
   // Marks the add row's key input as rejected, or clears it with a null
-  // `render`. The message goes on the input itself so the browser presents
+  // `render`. `message` names the i18n key saying why. The message goes on the input itself so the browser presents
   // it: the template has no message element to write into, and adding one
   // would impose a layout on the host. A render whose i18n omits the key
   // (a host supplying its own) simply gets no message, never a broken one.
-  _setAlertInfoKeyValidity(element, render) {
+  _setAlertInfoKeyValidity(element, render, message = "alertinfoinvalid") {
     if (!element || typeof element.setCustomValidity != "function") {
       return;
     }
 
-    const key = render ? (render.i18n || {}).alertinfoinvalid : null;
+    const key = render ? (render.i18n || {})[message] : null;
     const translator = this._libwebphone.i18nTranslator();
 
     element.setCustomValidity(

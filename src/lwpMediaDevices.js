@@ -356,187 +356,281 @@ export default class extends lwpRenderer {
       return Promise.reject();
     }
 
-    // The secondary ring output exists to add a *second* device: pointing it
-    // at the primary's would only play the ringtone twice into one speaker.
-    // The default template already filters that device out of the list, so
-    // this is the guard for a host app calling in directly.
+    // Without a movable element sink a secondary device would only ring
+    // whatever the default device is - most likely the primary's - so
+    // _changeSecondaryRingOutputDevice() keeps it silent. Resolving would tell
+    // the caller a second device is ringing when nothing is; only "none" is
+    // honest to accept here.
     if (
       deviceKind == "ringoutput2" &&
-      this._isPrimaryRingDevice(preferedDevice)
+      preferedDevice.id != "none" &&
+      !this._canOfferSecondaryRingOutput()
     ) {
       const error = new Error(
-        "the secondary ring output cannot be the primary ring output device"
+        "this browser cannot direct a secondary ring output to a device"
       );
 
-      this._emit("ring.output.secondary.error", this, error);
+      this._emitSecondaryRingOutputError(preferedDevice, error);
 
       return Promise.reject(error);
     }
 
     const release = await this._changeStreamMutex.acquire();
-    this._preferDevice(preferedDevice);
+
+    // The secondary ring output exists to add a *second* device: pointing it
+    // at the primary's would only play the ringtone twice into one speaker.
+    // The default template already filters that device out of the list, so
+    // this is the guard for a host app calling in directly. Inside the lock,
+    // not before it: a primary change queued ahead of this one can move onto
+    // this device while it waits, and a check made before that would let both
+    // ring outputs land on the same speaker.
+    if (
+      deviceKind == "ringoutput2" &&
+      this._isPrimaryRingDevice(preferedDevice)
+    ) {
+      release();
+
+      const error = new Error(
+        "the secondary ring output cannot be the primary ring output device"
+      );
+
+      this._emitSecondaryRingOutputError(preferedDevice, error);
+
+      return Promise.reject(error);
+    }
+
+    // An explicit choice supersedes any startup selection still waiting for
+    // the ringer to go quiet.
+    this._deferredOutputKinds.delete(deviceKind);
 
     // finally(), not then(): a rejection would otherwise hold the mutex
     // forever, deadlocking every subsequent device change.
-    switch (deviceKind) {
-      case "ringoutput":
-        return this._changeRingOutputDevice(preferedDevice).finally(release);
-      case "ringoutput2":
-        return this._changeSecondaryRingOutputDevice(preferedDevice).finally(
-          release
-        );
-      case "audiooutput":
-        return this._changeOutputDevice(preferedDevice).finally(release);
-      default:
-        return this._changeInputDevice(preferedDevice).finally(release);
+    if (this._isOutputDeviceKind(deviceKind)) {
+      // Output kinds record the preference themselves, and only once the sink
+      // has actually moved: recording it up front would persist a device that
+      // audio never reached.
+      return this._applyOutputDevice(deviceKind, preferedDevice, true).finally(
+        release
+      );
     }
+
+    this._preferDevice(preferedDevice);
+
+    return this._changeInputDevice(preferedDevice).finally(release);
   }
 
   async refreshAvailableDevices() {
-    return this._shimEnumerateDevices()
-      .then(async (devices) => {
-        const release = await this._changeStreamMutex.acquire();
-        const alteredTrackKinds = [];
-        const alteredOutputDevices = [];
+    const devices = await this._shimEnumerateDevices();
 
-        // NOTE: assume all devices are disconnected then transition
-        //  each back to connected if enumerated
-        this._forEachAvailableDevice((availableDevice) => {
-          if (availableDevice.id != "none") {
-            availableDevice.connected = false;
-          }
-        });
+    // Held to the very end, sink moves included: released any earlier, two
+    // refreshes from a burst of devicechange events would interleave their
+    // setSinkId() calls with each other and with changeDevice(), and whichever
+    // settled last would win regardless of which was the newer decision.
+    const release = await this._changeStreamMutex.acquire();
 
-        this._importInputDevices(devices);
-        this._sortAvailableDevices();
+    try {
+      const alteredTrackKinds = [];
+      const alteredOutputDevices = [];
 
-        Object.keys(this._availableDevices).forEach((deviceKind) => {
-          const selectedDevice = this._availableDevices[deviceKind].find(
-            (availableDevice) => {
-              return availableDevice.selected;
-            }
-          );
-          const preferedDevice = this._availableDevices[deviceKind].find(
-            (availableDevice) => {
-              return availableDevice.connected && availableDevice.id != "none";
-            }
-          );
-          // The secondary ring output is opt-in and defaults to none, so it
-          // never promotes itself onto a newly connected device the way the
-          // other kinds do - it only ever falls back to none when whatever it
-          // was using goes away.
-          const isSecondaryRing = deviceKind === "ringoutput2";
-          const replacementDevice = isSecondaryRing
-            ? this._findAvailableDevice(deviceKind, "none")
-            : preferedDevice;
-          const switchToPrefered =
-            !isSecondaryRing &&
-            selectedDevice &&
-            preferedDevice &&
-            selectedDevice.preference < preferedDevice.preference;
-          const selectedDeviceDisconnected =
-            selectedDevice && !selectedDevice.connected;
-
-          if (switchToPrefered || selectedDeviceDisconnected) {
-            selectedDevice.selected = false;
-            alteredTrackKinds.push(selectedDevice.trackKind);
-
-            if (replacementDevice) {
-              replacementDevice.selected = true;
-              if (
-                ["audiooutput", "ringoutput", "ringoutput2"].includes(
-                  deviceKind
-                )
-              ) {
-                alteredOutputDevices.push({
-                  deviceKind,
-                  device: replacementDevice,
-                });
-              }
-            }
-          }
-        });
-
-        return this._mediaStreamPromise.then((mediaStream) => {
-          const constraints = this._createConstraints();
-          const alteredConstraints = {};
-
-          mediaStream.getTracks().forEach((track) => {
-            const trackParameters = lwpUtils.trackParameters(
-              mediaStream,
-              track
-            );
-            const deviceKind = lwpUtils.trackKindtoDeviceKind(track.kind);
-            const selectedDevice = this._availableDevices[deviceKind].find(
-              (availableDevice) => {
-                return availableDevice.selected;
-              }
-            );
-
-            if (selectedDevice) {
-              const differentId =
-                selectedDevice.id != trackParameters.settings.deviceId;
-              const differentLabel = selectedDevice.label != track.label;
-              if (differentId || differentLabel) {
-                alteredTrackKinds.push(track.kind);
-                this._removeTrack(mediaStream, track);
-              }
-            } else if (track.readyState != "live") {
-              alteredTrackKinds.push(track.kind);
-              this._removeTrack(mediaStream, track);
-            }
-          });
-
-          alteredTrackKinds.forEach((trackKind) => {
-            if (constraints[trackKind]) {
-              alteredConstraints[trackKind] = constraints[trackKind];
-            }
-          });
-
-          release();
-
-          return this._startInputStreams(alteredConstraints).then(() => {
-            return this._mediaStreamPromise;
-          }).then((mediaStream) => {
-            ["audio", "video"].forEach((trackKind) => {
-              if (alteredConstraints[trackKind]) {
-                const newTrack = mediaStream.getTracks().find(
-                  (t) => t.kind === trackKind && t.readyState === "live"
-                );
-                if (newTrack) {
-                  this._emit(
-                    trackKind + ".input.changed",
-                    this,
-                    lwpUtils.trackParameters(mediaStream, newTrack),
-                    null
-                  );
-                }
-              }
-            });
-
-            // Before the applications below, not after: a primary promoted
-            // onto whatever the secondary is using has to give the secondary
-            // somewhere else to go, and the selections are already settled -
-            // resolving it here keeps it from racing an in-flight change.
-            this._enforceDistinctRingOutputs();
-
-            alteredOutputDevices.forEach(({ deviceKind, device }) => {
-              if (deviceKind === "ringoutput") {
-                this._changeRingOutputDevice(device);
-              } else if (deviceKind === "ringoutput2") {
-                this._changeSecondaryRingOutputDevice(device);
-              } else {
-                this._changeOutputDevice(device);
-              }
-            });
-          });
-        });
-      })
-      .then(() => {
-        this._sortAvailableDevices();
-        this._emit("devices.refreshed", this, this._availableDevices);
-        this.updateRenders();
+      // NOTE: assume all devices are disconnected then transition
+      //  each back to connected if enumerated
+      this._forEachAvailableDevice((availableDevice) => {
+        if (availableDevice.id != "none") {
+          availableDevice.connected = false;
+        }
       });
+
+      this._importInputDevices(devices);
+      this._sortAvailableDevices();
+
+      Object.keys(this._availableDevices).forEach((deviceKind) => {
+        const selectedDevice = this._availableDevices[deviceKind].find(
+          (availableDevice) => {
+            return availableDevice.selected;
+          }
+        );
+        const preferedDevice = this._availableDevices[deviceKind].find(
+          (availableDevice) => {
+            return availableDevice.connected && availableDevice.id != "none";
+          }
+        );
+        // The secondary ring output is opt-in and defaults to none, so it
+        // never promotes itself onto a newly connected device the way the
+        // other kinds do - it only ever falls back to none when whatever it
+        // was using goes away.
+        const isSecondaryRing = deviceKind === "ringoutput2";
+        const replacementDevice = isSecondaryRing
+          ? this._findAvailableDevice(deviceKind, "none")
+          : preferedDevice;
+        const switchToPrefered =
+          !isSecondaryRing &&
+          selectedDevice &&
+          preferedDevice &&
+          selectedDevice.preference < preferedDevice.preference;
+        const selectedDeviceDisconnected =
+          selectedDevice && !selectedDevice.connected;
+
+        if (!switchToPrefered && !selectedDeviceDisconnected) {
+          return;
+        }
+
+        if (this._isOutputDeviceKind(deviceKind)) {
+          // The selection is left where it is: _applyOutputDevice() marks the
+          // replacement once its sink has actually moved, so a setSinkId()
+          // that fails cannot leave the selector showing a device audio is
+          // not going to. Nor does it record a preference - this is an
+          // automatic fallback, and promoting it would outrank the device the
+          // user chose, which then would not be switched back to on
+          // reconnecting.
+          if (replacementDevice) {
+            alteredOutputDevices.push({
+              deviceKind,
+              device: replacementDevice,
+            });
+          }
+
+          return;
+        }
+
+        selectedDevice.selected = false;
+        alteredTrackKinds.push(selectedDevice.trackKind);
+
+        if (replacementDevice) {
+          replacementDevice.selected = true;
+        }
+      });
+
+      const mediaStream = await this._mediaStreamPromise;
+      const constraints = this._createConstraints();
+      const alteredConstraints = {};
+      // The parameters of each track this refresh takes away, by track kind -
+      // reported as the previous track if a replacement starts, or as lost if
+      // none does.
+      const removedTracks = {};
+
+      mediaStream.getTracks().forEach((track) => {
+        const trackParameters = lwpUtils.trackParameters(mediaStream, track);
+        const deviceKind = lwpUtils.trackKindtoDeviceKind(track.kind);
+        const selectedDevice = this._availableDevices[deviceKind].find(
+          (availableDevice) => {
+            return availableDevice.selected;
+          }
+        );
+        let remove = track.readyState != "live";
+
+        if (selectedDevice) {
+          const differentId =
+            selectedDevice.id != trackParameters.settings.deviceId;
+          const differentLabel = selectedDevice.label != track.label;
+          remove = differentId || differentLabel;
+        }
+
+        if (remove) {
+          // Whether the device this track came from is still plugged in -
+          // switching up to a newly connected preferred device removes a
+          // track whose own device is fine.
+          const sourceDevice = this._findAvailableDevice(
+            deviceKind,
+            trackParameters.settings.deviceId
+          );
+          alteredTrackKinds.push(track.kind);
+          removedTracks[track.kind] = {
+            parameters: trackParameters,
+            sourceConnected:
+              track.readyState == "live" &&
+              !!sourceDevice &&
+              sourceDevice.connected,
+            sourceDevice,
+          };
+          this._removeTrack(mediaStream, track);
+        }
+      });
+
+      alteredTrackKinds.forEach((trackKind) => {
+        if (constraints[trackKind]) {
+          alteredConstraints[trackKind] = constraints[trackKind];
+        }
+      });
+
+      // Taken before the restart so whether an input actually changed is a
+      // comparison of tracks, not an inference from which constraint keys
+      // _startInputStreams() happened to leave behind.
+      const liveTrack = (stream, trackKind) => {
+        return (
+          stream.getTracks().find((track) => {
+            return track.kind == trackKind && track.readyState == "live";
+          }) || null
+        );
+      };
+      const tracksBefore = {
+        audio: liveTrack(mediaStream, "audio"),
+        video: liveTrack(mediaStream, "video"),
+      };
+      let currentStream = mediaStream;
+
+      try {
+        // A copy: _startInputStreams() deletes from the object it is handed.
+        currentStream = await this._startInputStreams(
+          Object.assign({}, alteredConstraints)
+        );
+      } catch (error) {
+        // getUserMedia.error has already been emitted. Carried on past rather
+        // than rejected out of the refresh: losing the last microphone is
+        // exactly this case, and it still has to be reported below - and the
+        // device list still refreshed - rather than end as an unhandled
+        // rejection in a devicechange listener.
+      }
+
+      ["audio", "video"].forEach((trackKind) => {
+        const newTrack = liveTrack(currentStream, trackKind);
+        const removed = removedTracks[trackKind];
+
+        if (newTrack && newTrack !== tracksBefore[trackKind]) {
+          this._emit(
+            trackKind + ".input.changed",
+            this,
+            lwpUtils.trackParameters(currentStream, newTrack),
+            removed ? removed.parameters : null
+          );
+        } else if (!newTrack && removed && removed.sourceConnected) {
+          // The switch to a newly preferred device failed (busy, permission)
+          // but the device we were on is still there. Calls keep sending
+          // from their own clones of it, so nothing is lost - put the
+          // selection back on it rather than leave the selector showing a
+          // device that never started, and don't report a loss that would
+          // make calls drop a working track.
+          const deviceKind = lwpUtils.trackKindtoDeviceKind(trackKind);
+          this._availableDevices[deviceKind].forEach((availableDevice) => {
+            availableDevice.selected =
+              availableDevice === removed.sourceDevice;
+          });
+        } else if (!newTrack && removed) {
+          // A track was taken away and nothing replaced it - the device was
+          // unplugged with no other to fall back to, or the fallback could
+          // not be started. A separate event rather than input.changed with
+          // a null track: existing input.changed listeners dereference the
+          // track unconditionally, and a throw from one would stop the rest
+          // (calls among them) from hearing about the change at all.
+          this._emit(trackKind + ".input.lost", this, removed.parameters);
+        }
+      });
+
+      // Awaited one at a time and inside the lock, so the selections they mark
+      // are the ones the sinks really ended up on. A primary ring output
+      // promoted onto whatever the secondary is using moves the secondary off
+      // it as part of its own change (see _changeRingOutputDevice()).
+      for (const { deviceKind, device } of alteredOutputDevices) {
+        await this._applyOutputDevice(deviceKind, device).catch(() => {
+          // Already reported through the kind's own error event.
+        });
+      }
+    } finally {
+      release();
+    }
+
+    this._sortAvailableDevices();
+    this._emit("devices.refreshed", this, this._availableDevices);
+    this.updateRenders();
   }
 
   updateRenders() {
@@ -653,6 +747,10 @@ export default class extends lwpRenderer {
     this._changeStreamMutex = new Mutex();
 
     this._recoveryPromise = null;
+
+    // Ring output kinds whose startup selection was held back because the
+    // output was audible at the time - see _applyDeferredOutputDevices().
+    this._deferredOutputKinds = new Set();
 
     this._inputActive = false;
 
@@ -872,15 +970,24 @@ export default class extends lwpRenderer {
             }
           );
 
-          if (selectedDevice && !this._isOutputAudible(deviceKind)) {
-            if (deviceKind == "ringoutput") {
-              this._changeRingOutputDevice(selectedDevice);
-            } else if (deviceKind == "ringoutput2") {
-              this._changeSecondaryRingOutputDevice(selectedDevice);
-            } else {
-              this._changeOutputDevice(selectedDevice);
-            }
+          if (!selectedDevice) {
+            return;
           }
+
+          // Not moved mid-ring, but not dropped either: nothing else applies
+          // a startup selection, so a skipped one would leave the ring on the
+          // default device - or, for the secondary, never switched on at all -
+          // for the life of the page. Applied once it goes quiet instead (see
+          // _applyDeferredOutputDevices()).
+          if (this._isOutputAudible(deviceKind)) {
+            this._deferredOutputKinds.add(deviceKind);
+
+            return;
+          }
+
+          this._applyOutputDevice(deviceKind, selectedDevice).catch(() => {
+            // Already reported through the kind's own error event.
+          });
         });
 
         this._applyInputDeviceSelection(mediaStream);
@@ -917,6 +1024,25 @@ export default class extends lwpRenderer {
     });
     this._libwebphone.on("audioContext.started", () => {
       this._startMediaElements();
+    });
+
+    // Whatever made a ring output audible at startup ending is the moment a
+    // held-back selection can be applied. On the next task rather than here:
+    // this instance is created before lwpAudioContext, so these run ahead of
+    // its own listeners, before it has recorded that the sound stopped.
+    [
+      "call.ringing.stopped",
+      "audioContext.ringtone.preview.stopped",
+      "audioContext.preview.tone.stopped",
+      "audioContext.preview.loopback.stopped",
+    ].forEach((event) => {
+      this._libwebphone.on(event, () => {
+        if (this._deferredOutputKinds.size > 0) {
+          setTimeout(() => {
+            this._applyDeferredOutputDevices();
+          }, 0);
+        }
+      });
     });
 
     this._libwebphone.on("mediaDevices.streams.started", () => {
@@ -987,8 +1113,10 @@ export default class extends lwpRenderer {
               if (element.options) {
                 const deviceId = element.options[element.selectedIndex].value;
                 // Caught, unlike the other kinds: changeDevice() rejects a
-                // secondary that duplicates the primary, and the re-render
-                // puts the selector back to what is actually in use.
+                // secondary that duplicates the primary, that the browser
+                // cannot direct anywhere, or whose sink would not move - and
+                // the re-render puts the selector back to what is actually
+                // in use.
                 this.changeDevice("ringoutput2", deviceId).catch(() => {
                   this.updateRenders();
                 });
@@ -1160,10 +1288,73 @@ export default class extends lwpRenderer {
 
   /** Helper functions */
 
+  _isOutputDeviceKind(deviceKind) {
+    return ["ringoutput", "ringoutput2", "audiooutput"].includes(deviceKind);
+  }
+
+  // The one dispatch for moving an output kind onto a device. `prefer` records
+  // it as the user's choice (preferedDeviceIds) - for an explicit
+  // changeDevice() only, never for automatic fallbacks or re-applications.
+  _applyOutputDevice(deviceKind, preferedDevice, prefer = false) {
+    switch (deviceKind) {
+      case "ringoutput":
+        return this._changeRingOutputDevice(preferedDevice, prefer);
+      case "ringoutput2":
+        return this._changeSecondaryRingOutputDevice(preferedDevice, prefer);
+      default:
+        return this._changeOutputDevice(preferedDevice, prefer);
+    }
+  }
+
+  // Applies the startup selections _initAvailableDevices() held back while
+  // their output was audible, once it no longer is. Under the device-change
+  // mutex like every other sink move, and re-reads the selection rather than
+  // trusting the one from startup in case it has changed since.
+  async _applyDeferredOutputDevices() {
+    if (this._deferredOutputKinds.size == 0) {
+      return;
+    }
+
+    const release = await this._changeStreamMutex.acquire();
+
+    try {
+      for (const deviceKind of Array.from(this._deferredOutputKinds)) {
+        if (this._isOutputAudible(deviceKind)) {
+          continue;
+        }
+
+        this._deferredOutputKinds.delete(deviceKind);
+
+        const selectedDevice = this.getPreferedDevice(deviceKind);
+
+        if (selectedDevice) {
+          await this._applyOutputDevice(deviceKind, selectedDevice).catch(
+            () => {
+              // Already reported through the kind's own error event.
+            }
+          );
+        }
+      }
+    } finally {
+      release();
+    }
+  }
+
   // Called once the sink has actually moved (or immediately, where there is no
   // sink to move): the renders and getPreferedDevice() read this selection, so
-  // it must not run ahead of a setSinkId() that then fails.
-  _markOutputDeviceSelected(deviceKind, preferedDevice, eventName) {
+  // it must not run ahead of a setSinkId() that then fails. The same goes for
+  // the preference, which is recorded here rather than up front - and before
+  // the event, since hosts persist preferedDeviceIds in response to it.
+  _markOutputDeviceSelected(
+    deviceKind,
+    preferedDevice,
+    eventName,
+    prefer = false
+  ) {
+    if (prefer) {
+      this._preferDevice(preferedDevice);
+    }
+
     this._availableDevices[deviceKind].forEach((availableDevice) => {
       availableDevice.selected = availableDevice.id == preferedDevice.id;
     });
@@ -1173,7 +1364,7 @@ export default class extends lwpRenderer {
     }
   }
 
-  async _changeRingOutputDevice(preferedDevice) {
+  async _changeRingOutputDevice(preferedDevice, prefer = false) {
     const audioContext = this._libwebphone.getAudioContext();
     const element = this._config.ringoutput.mediaElement.element;
     let moveSink = null;
@@ -1198,11 +1389,11 @@ export default class extends lwpRenderer {
       this._markOutputDeviceSelected(
         "ringoutput",
         preferedDevice,
-        "ring.output.changed"
+        "ring.output.changed",
+        prefer
       );
-      this._enforceDistinctRingOutputs();
 
-      return;
+      return this._enforceDistinctRingOutputs();
     }
 
     return Promise.resolve()
@@ -1211,9 +1402,11 @@ export default class extends lwpRenderer {
         this._markOutputDeviceSelected(
           "ringoutput",
           preferedDevice,
-          "ring.output.changed"
+          "ring.output.changed",
+          prefer
         );
-        this._enforceDistinctRingOutputs();
+
+        return this._enforceDistinctRingOutputs();
       })
       .catch((error) => {
         this._emit("ring.output.error", this, error);
@@ -1225,16 +1418,13 @@ export default class extends lwpRenderer {
   // it (see lwpAudioContext._initOutputAudio), so this second device is
   // reached through its own MediaStream -> <audio> hand-off. lwpAudioContext
   // owns whether anything is fed down that path; this owns where it lands.
-  async _changeSecondaryRingOutputDevice(preferedDevice) {
+  async _changeSecondaryRingOutputDevice(preferedDevice, prefer = false) {
     const audioContext = this._libwebphone.getAudioContext();
     const element = this._config.ringoutput2.mediaElement.element;
     // Without a movable sink the secondary would land on the default device -
     // most likely the primary's, ringing it twice. Better to stay silent.
     const enabled =
-      preferedDevice.id != "none" &&
-      this._config.ringoutput2.enabled &&
-      !!element &&
-      element.setSinkId !== undefined;
+      preferedDevice.id != "none" && this._canOfferSecondaryRingOutput();
 
     const finish = () => {
       if (audioContext) {
@@ -1254,7 +1444,8 @@ export default class extends lwpRenderer {
       this._markOutputDeviceSelected(
         "ringoutput2",
         preferedDevice,
-        "ring.output.secondary.changed"
+        "ring.output.secondary.changed",
+        prefer
       );
     };
 
@@ -1270,8 +1461,42 @@ export default class extends lwpRenderer {
       })
       .then(finish)
       .catch((error) => {
-        this._emit("ring.output.secondary.error", this, error);
+        this._emitSecondaryRingOutputError(preferedDevice, error);
+
+        // Rethrown, not swallowed: resolving told changeDevice() the second
+        // device was ringing when it was not, and left the selector showing
+        // it - the default template only puts the selector back on a
+        // rejection. The selection itself is untouched (finish never ran).
+        throw error;
       });
+  }
+
+  // Whether a secondary ring device can be honoured at all: it needs its own
+  // element with a movable sink, since an AudioContext has one sink and the
+  // primary ring output already owns it.
+  _canOfferSecondaryRingOutput() {
+    const element = this._config.ringoutput2.mediaElement.element;
+
+    return !!(
+      this._config.ringoutput2.enabled &&
+      element &&
+      element.setSinkId !== undefined
+    );
+  }
+
+  // One payload for every mediaDevices.ring.output.secondary.error: element,
+  // error, device. The first two line up with the event the element's own
+  // HTML "error" event is forwarded as under the same name (element, event),
+  // and with ring.output.secondary.play.error (element, error), so a listener
+  // can read the second argument as the cause whichever raised it.
+  _emitSecondaryRingOutputError(preferedDevice, error) {
+    this._emit(
+      "ring.output.secondary.error",
+      this,
+      this._config.ringoutput2.mediaElement.element,
+      error,
+      preferedDevice
+    );
   }
 
   // Whether a ringoutput2 device would land on the speaker the primary ring
@@ -1321,10 +1546,9 @@ export default class extends lwpRenderer {
     }
 
     // Not through changeDevice(): this runs from inside the device-change
-    // mutex, which is not reentrant.
-    this._preferDevice(noneDevice);
-
-    return this._changeSecondaryRingOutputDevice(noneDevice);
+    // mutex, which is not reentrant. Recorded as the preference so a reload
+    // does not resurrect the device the secondary gave up.
+    return this._changeSecondaryRingOutputDevice(noneDevice, true);
   }
 
   async _applyInputDeviceSelection(mediaStream) {
@@ -1390,7 +1614,7 @@ export default class extends lwpRenderer {
     );
   }
 
-  async _changeOutputDevice(preferedDevice) {
+  async _changeOutputDevice(preferedDevice, prefer = false) {
     const element = this._config.audiooutput.mediaElement.element;
 
     // No context-sink branch: the tones stream stays on the element path in
@@ -1400,7 +1624,8 @@ export default class extends lwpRenderer {
       this._markOutputDeviceSelected(
         preferedDevice.deviceKind,
         preferedDevice,
-        "audio.output.changed"
+        "audio.output.changed",
+        prefer
       );
 
       return;
@@ -1414,7 +1639,8 @@ export default class extends lwpRenderer {
         this._markOutputDeviceSelected(
           preferedDevice.deviceKind,
           preferedDevice,
-          "audio.output.changed"
+          "audio.output.changed",
+          prefer
         );
       })
       .catch((error) => {

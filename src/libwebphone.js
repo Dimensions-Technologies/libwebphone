@@ -16,7 +16,9 @@ import lwpAudioContext from "./lwpAudioContext";
 
 export default class extends EventEmitter {
     constructor(config = {}) {
-        super();
+        // Every lwpCall binds its own listeners here, so eventemitter2's
+        // default limit of 10 would warn once enough calls are up at once.
+        super({ maxListeners: 0 });
         this._libwebphone = this;
         this._initProperties(config);
         this._initInternationalization(this._config.i18n);

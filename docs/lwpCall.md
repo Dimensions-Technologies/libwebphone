@@ -230,6 +230,39 @@ Returns:
 | ------------------------------------------------------------------------------------------- | ------------------------------------------------ |
 | string or [JsSIP.NameAddrHeader](https://jssip.net/documentation/3.4.x/api/nameAddrHeader/) | Representation of the instance's remote identity |
 
+#### remoteIdentityOverride(details)
+
+| Name    | Type    | Default | Description                                                                |
+| ------- | ------- | ------- | -------------------------------------------------------------------------- |
+| details | boolean | false   | If true, returns `{ display_name, uri_user }` otherwise returns a string |
+
+The caller identity the PBX asserted mid-call, in the `P-Asserted-Identity`
+header of an in-dialog SIP UPDATE (sent, for example, when a call is retrieved
+from park and the far end is now someone else). remoteIdentity() is left
+untouched - it keeps describing the dialog's From/To - so a host app that wants
+the asserted identity should prefer this when it isn't null.
+
+Unlike remoteIdentity(), the string form is **only the URI's user part**
+(`+447866266719`), never `display_name (uri_user)`. The display name is still
+available, as `display_name` (null if the header had none), via the details
+form.
+
+All P-Asserted-Identity values are considered in order (RFC 3325 allows a SIP
+and a tel URI, as separate headers or comma-separated) and the first one that
+parses is used - `name-addr` or bare `addr-spec`, with a `sip:`, `sips:` or
+`tel:` URI. Each time it changes `call.remoteIdentity.updated` is emitted. An
+UPDATE with no usable value (a session refresh, for instance) leaves an
+earlier override in place. It is cleared when the call is destroyed.
+
+> Only UPDATEs on a confirmed dialog are seen: jssip answers an UPDATE on an
+> early (still ringing) dialog with 403 itself, without surfacing it.
+
+Returns:
+
+| Type                     | Description                                                       |
+| ------------------------ | ----------------------------------------------------------------- |
+| null, string or Object   | null until an identity has been asserted, otherwise as described |
+
 #### remoteURIUser()
 
 This returns the user representation of the instance's remote URI 
@@ -278,6 +311,16 @@ If the instance has a session, invokes the jssip hold method described by jssip
 as:
 
 > Puts the call on hold by sending a Re-INVITE or UPDATE SIP request.
+
+While the call is held locally (`isOnHold(true).local`) the outbound audio
+encoder is also paused (`RTCRtpSender.setParameters()` with every encoding
+`active: false`), and resumed on unhold. Holding only changes the SDP
+direction, so without this the encoder kept running and the far end's jitter
+buffer built up audio for the length of the hold, heard as a lasting delay
+after unhold. The pause follows jssip's local hold state - it is re-applied to
+a sender added while held, a declined unhold leaves it paused, and a hold
+placed by the far end doesn't touch it. A failure to pause or resume is
+reported as `call.error`.
 
 #### isOnHold(details)
 
@@ -379,6 +422,9 @@ end sends a NOTIFY as the referred-to call progresses:
 - If the NOTIFY reports failure, or the REFER request itself is rejected, this
   behaves like any other failed transfer attempt: `transfer.failed` is
   emitted, and if autoHold was used to hold the call it is unheld again.
+- If the session can't send a REFER at all (it isn't, or is no longer,
+  confirmed - jssip's refer() returns false), the same happens straight away:
+  `transfer.failed` then `transfer.complete`, unholding first if autoHold.
 
 > NOTE! If an external application places a call on hold, then attempts a
 > transfer by providing the target argument but leaves the autoHold enabled, if
@@ -555,7 +601,14 @@ error.
 | newTrack | [MediaStreamTrack](https://developer.mozilla.org/en-US/docs/Web/API/MediaStreamTrack) |         | A MediaStream track to add to the call, replacing that media type if already present |
 
 Based on the track.kind, replace or add the new track to the peerConnection.
-This will also trigger renegotiation.
+This will also trigger renegotiation. Returns a Promise that settles once the
+track is in place (undefined if there's no open peer connection).
+
+The track is used as given. When lwpMediaDevices switches an input device
+(`mediaDevices.audio.input.changed` / `mediaDevices.video.input.changed`) the
+call instead takes its own clone of the new device track - the event carries
+lwpMediaDevices' shared track, and handing that to a call would let its mute
+or hangup affect every call - and stops the track it replaced.
 
 #### removeSenderTrack(kind)
 
@@ -572,7 +625,8 @@ Returns an object with: callId, hasSession, progress, established, ended,
 held, isAudioMuted, isVideoMuted, primary, inConference, conferenceId,
 inTransfer, direction, terminating, originating, alertInfo, localIdentity,
 remoteIdentity, remoteIdentityOverride - see the corresponding
-getter/method above for each field's meaning.
+getter/method above for each field's meaning (remoteIdentityOverride is the
+string form: the asserted URI user part, or null).
 
 ## Configuration
 
@@ -722,12 +776,14 @@ takes priority over the top-level config for that call only.
 | call.receive.info                  | event ([jssip newInfo](https://jssip.net/documentation/3.4.x/api/session/#event_newInfo))                                  | As defined by jssip "Fired for an incoming or outgoing SIP INFO message."                                                                                                                                                                                                                                   |
 | call.hold                          | event ([jssip hold](https://jssip.net/documentation/3.4.x/api/session/#event_hold))                                        | As defined by jssip "Fired when the user or the peer puts the other side on hold."                                                                                                                                                                                                                          |
 | call.unhold                        | event ([jssip unhold](https://jssip.net/documentation/3.4.x/api/session/#event_unhold))                                    | As defined by jssip "Fired when the user or the peer resumes the other end from hold."                                                                                                                                                                                                                      |
+| call.remoteIdentity.updated        |                                                                                                                            | Emitted when an in-dialog UPDATE asserts a new caller identity - see remoteIdentityOverride(). The built-in templates don't render it; a host app should re-read remoteIdentityOverride() / summary() on it |
+| call.error                         | error (Error)                                                                                                              | Emitted for a non-fatal failure the call recovered from or ignored - e.g. pausing/resuming the audio encoder on hold, setSinkId on a media element, the auto-answer warning tone, answer() being refused or failing for lack of media, a device switch failing to replace a sender track. The call carries on; this exists so the failure is visible |
 | call.muted                         | event ([jssip muted](https://jssip.net/documentation/3.4.x/api/session/#event_muted))                                      | As defined by jssip "Fired when the local media is muted."                                                                                                                                                                                                                                                  |
 | call.unmuted                       | event ([jssip unmuted](https://jssip.net/documentation/3.4.x/api/session/#event_unmuted))                                  | As defined by jssip "Fired when the local media is unmuted."                                                                                                                                                                                                                                                |
 | call.ended                         | event ([jssip ended](https://jssip.net/documentation/3.4.x/api/session/#event_ended))                                      | As defined by jssip "Fired when an established call ends."                                                                                                                                                                                                                                                  |
 | call.failed                        | event ([jssip failed](https://jssip.net/documentation/3.4.x/api/session/#event_failed))                                    | As defined by jssip "Fired when the session was unable to establish."                                                                                                                                                                                                                                       |
 | call.timeupdate                    | answerTime (Date), duration (integer, milliseconds), prettyMilliseconds (string)                                           | Emitted every 100ms                                                                                                                                                                                                                                                                                         |
-| call.terminated                    |                                                                                                                            | Emitted when the instance is destroyed                                                                                                                                                                                                                                                                      |
+| call.terminated                    |                                                                                                                            | Emitted when the instance is destroyed (its session ended or failed). Straight afterwards every listener the call registered - on the jssip session, the peer connection, its media elements, libwebphone and the document - is removed, so no further call.{type}.{kind}.{eventName} media element events follow for it |
 | call.promoted                      |                                                                                                                            | Emitted when the instance is made the primary                                                                                                                                                                                                                                                               |
 | call.demoted                       |                                                                                                                            | Emitted when the instance looses its priority status                                                                                                                                                                                                                                                        |
 | call.local.audio.removed           | trackParameters (lwpUtil.trackParameters)                                                                                  | Emitted when the local audio track is not discovered in the peerConnection                                                                                                                                                                                                                                  |
@@ -778,8 +834,8 @@ takes priority over the top-level config for that call only.
 
 | Event                              | Reason                                                                                                |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| mediaDevices.audio.input.changed   | Invokes either replaceSenderTrack() or removesSenderTrack()                                           |
-| mediaDevices.video.input.changed   | Invokes either replaceSenderTrack() or removesSenderTrack()                                           |
+| mediaDevices.audio.input.changed   | Invokes replaceSenderTrack() with a per-call clone of the new track, or removeSenderTrack()           |
+| mediaDevices.video.input.changed   | Invokes replaceSenderTrack() with a per-call clone of the new track                                   |
 | mediaDevices.audio.output.changed  | Updates the sinkId of the local audio, local video, remote audio and remote video HTML media elements |
 | audioContext.channel.master.volume | Invokes changeVolume() to set the volume of the remote audio and remote video HTML media elements     |
 | audioContext.channel.remote.volume | Invokes changeVolume() to set the volume of the remote audio and remote video HTML media elements     |

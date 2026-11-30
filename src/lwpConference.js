@@ -220,14 +220,17 @@ export default class {
    * decode path per leg, so muting a participant silences it everywhere at
    * once - there's no way to keep listening privately while cutting them
    * off from everyone else, and this mirrors that. They can still hear
-   * everyone else; only their own contribution is silenced.
+   * everyone else; only their own contribution is silenced. Acts on the
+   * leg that really has focus (isPrimary()), not this class's last-tracked
+   * leg - no-ops while focus is outside the conference (e.g. on the "New
+   * Call" placeholder), since no leg is focused then.
    */
   muteCaller() {
     if (!this.isActive()) {
       return;
     }
 
-    const call = this._primaryCall;
+    const call = this._focusedLeg();
     const leg = this._findGraphLeg(call);
 
     if (!leg || leg.muted) {
@@ -253,7 +256,7 @@ export default class {
       return;
     }
 
-    const call = this._primaryCall;
+    const call = this._focusedLeg();
     const leg = this._findGraphLeg(call);
 
     if (!leg || !leg.muted) {
@@ -264,10 +267,7 @@ export default class {
       leg.srcRemote.connect(other.dest);
     });
 
-    const remoteAudio = call.getRemoteAudio();
-    if (remoteAudio) {
-      remoteAudio.muted = false;
-    }
+    this._restoreCallerAudio(call);
 
     leg.muted = false;
 
@@ -276,16 +276,17 @@ export default class {
 
   /**
    * @param {lwpCall} [call] - Defaults to whichever leg is currently
-   * primary/focused, matching muteCaller()/unmuteCaller(). Pass an explicit
-   * call to check any leg regardless of focus (e.g. for a call-list display
-   * showing every leg at once).
+   * primary/focused, matching muteCaller()/unmuteCaller() (false while
+   * focus is outside the conference). Pass an explicit call to check any
+   * leg regardless of focus (e.g. for a call-list display showing every leg
+   * at once).
    */
   isCallerMuted(call = null) {
     if (!this.isActive()) {
       return false;
     }
 
-    const leg = this._findGraphLeg(call || this._primaryCall);
+    const leg = this._findGraphLeg(call || this._focusedLeg());
 
     return leg ? leg.muted : false;
   }
@@ -396,7 +397,9 @@ export default class {
     }
 
     const legs = this._legs;
-    const primaryCall = this._primaryCall;
+    // The leg that really has focus, if any - this._primaryCall is stale
+    // while focus is outside the conference (see switchLeg()).
+    const primaryCall = this._focusedLeg();
 
     // Flip state first - see _startConference() for why.
     legs.forEach((call) => {
@@ -416,10 +419,9 @@ export default class {
         return;
       }
 
-      const originalTrack = this._originalTracks.get(call);
-      if (originalTrack) {
-        call.replaceSenderTrack(originalTrack, false);
-      }
+      // Every leg is held just below, so its original track goes back
+      // disabled - see _restoreOriginalTrack().
+      this._restoreOriginalTrack(call, true);
 
       // Only the currently-focused leg skips _disconnectStreams() here. It
       // stays isPrimary()===true, and its Hold/Unhold button calls
@@ -533,12 +535,21 @@ export default class {
     const mediaDevices = this._libwebphone.getMediaDevices();
     const callList = this._libwebphone.getCallList();
 
+    if (!audioContext || !mediaDevices || !callList) {
+      console.warn(
+        "[lwpConference] addToConference(): audio context or media devices unavailable",
+        { hasAudioContext: !!audioContext, hasMediaDevices: !!mediaDevices }
+      );
+      this._emit("failed", this, "unavailable");
+      return;
+    }
+
     audioContext.startAudioContext();
 
     const primaryTrack = this._currentAudioTrack(primaryCall);
     const heldTrack = this._currentAudioTrack(heldCall);
-    const primaryRemoteStream = primaryCall.getRemoteAudio().srcObject;
-    const heldRemoteStream = heldCall.getRemoteAudio().srcObject;
+    const primaryRemoteStream = this._remoteStream(primaryCall);
+    const heldRemoteStream = this._remoteStream(heldCall);
 
     if (!primaryTrack || !heldTrack || !primaryRemoteStream || !heldRemoteStream) {
       console.warn(
@@ -559,6 +570,7 @@ export default class {
 
       if (!micTrack) {
         console.warn("[lwpConference] addToConference(): no microphone track available");
+        this._releaseMic();
         this._emit("failed", this, "no-microphone");
         return;
       }
@@ -568,14 +580,22 @@ export default class {
       // (call ended, user already merged another way, etc).
       if (!this.canAdd(heldCall) || callList.getCall() !== primaryCall) {
         console.warn("[lwpConference] addToConference(): state changed while acquiring microphone; aborting");
-        mediaDevices.stopStreams(this._micRequestId);
+        this._releaseMic();
         this._emit("failed", this, "state-changed");
         return;
       }
 
       const context = audioContext.getContext();
 
+      // Read before the state flip below - once the call is in a conference
+      // isMuted() reports the conference's mute instead of its own. A call
+      // muted before the merge must stay muted in the conference: the mix
+      // track is new, so JsSIP's track.enabled mute doesn't carry over.
+      const startMuted = !!primaryCall.isMuted(true).audio;
+
       this._graph = this._createGraphBase(context, micTrack);
+      this._muted = startMuted;
+      this._graph.micGain.gain.value = startMuted ? 0 : 1;
       this._legs = [];
       this._primaryCall = primaryCall;
 
@@ -618,6 +638,12 @@ export default class {
       this._emit("started", this, primaryCall, heldCall);
     }).catch((error) => {
       console.warn("[lwpConference] addToConference(): unexpected error, aborting", error);
+      if (!this.isActive()) {
+        // Failed before the conference went live - drop any half-built
+        // graph along with the mic tap.
+        this._teardownGraph();
+      }
+      this._releaseMic();
       this._emit("failed", this, "error");
     });
   }
@@ -628,7 +654,7 @@ export default class {
   // _startConference() this is fully synchronous.
   _growConference(call) {
     const track = this._currentAudioTrack(call);
-    const remoteStream = call.getRemoteAudio().srcObject;
+    const remoteStream = this._remoteStream(call);
 
     if (!track || !remoteStream) {
       console.warn(
@@ -704,8 +730,62 @@ export default class {
 
     const remoteAudio = call.getRemoteAudio();
     if (remoteAudio) {
-      remoteAudio.muted = false;
+      // With useAudioContext the remote element is kept muted on purpose
+      // (playback goes through lwpAudioContext instead) - unmuting it here
+      // would play the far end twice.
+      remoteAudio.muted = !!(call._config && call._config.useAudioContext);
     }
+  }
+
+  // The leg that really has UI focus right now, or null while focus is
+  // outside the conference. Unlike this._primaryCall, never stale.
+  _focusedLeg() {
+    return this._legs.find((call) => call.isPrimary()) || null;
+  }
+
+  _remoteStream(call) {
+    const remoteAudio = call.getRemoteAudio();
+    return remoteAudio ? remoteAudio.srcObject : null;
+  }
+
+  // Releases the conference's microphone tap after a failed start - but
+  // never while a conference is live, since it shares the same requestId
+  // (e.g. a second merge click that lost the race to the first).
+  _releaseMic() {
+    if (this.isActive()) {
+      return;
+    }
+
+    const mediaDevices = this._libwebphone.getMediaDevices();
+    if (mediaDevices) {
+      mediaDevices.stopStreams(this._micRequestId);
+    }
+  }
+
+  // Hands call back its pre-conference sender track. That track can't be
+  // reused as-is: JsSIP's hold and mute toggle `enabled` on whatever track
+  // the sender carries at the time, so a leg merged while held still has
+  // its original track disabled from that hold (the unhold during the
+  // conference only re-enabled the mix). Re-derive it from the state the
+  // call is handed back in, and carry the conference's shared mute over to
+  // the call's own session so the two can't disagree - a muted user stays
+  // muted rather than going live on the call. Must run after
+  // call._conferenceActive is cleared, so mute()/unmute() reach the session.
+  _restoreOriginalTrack(call, willHold = false) {
+    const originalTrack = this._originalTracks.get(call);
+    if (!originalTrack || !call.hasSession()) {
+      return;
+    }
+
+    if (this._muted) {
+      call.mute({ audio: true, video: false });
+    } else {
+      call.unmute({ audio: true, video: false });
+    }
+
+    originalTrack.enabled = !this._muted && !willHold && !call.isOnHold();
+
+    call.replaceSenderTrack(originalTrack, false);
   }
 
   _createGraphBase(context, micTrack) {
@@ -741,7 +821,11 @@ export default class {
     this._graph.micGain.connect(dest);
 
     this._graph.legs.forEach((existingLeg) => {
-      existingLeg.srcRemote.connect(dest);
+      // A caller-muted leg stays silenced for newcomers too - unmuteCaller()
+      // connects it to every other leg's destination, this one included.
+      if (!existingLeg.muted) {
+        existingLeg.srcRemote.connect(dest);
+      }
       srcRemote.connect(existingLeg.dest);
     });
 
@@ -805,12 +889,6 @@ export default class {
       return;
     }
 
-    // Real focus (call.isPrimary()) can differ from our own tracked
-    // this._primaryCall if the user had switched away from the conference
-    // entirely (e.g. to the "New Call" placeholder to dial a new number)
-    // without disturbing it - see switchLeg()'s equivalent lookup.
-    const wasReallyPrimary = call.isPrimary();
-
     this._removeLegFromGraph(call);
     this._legs = this._legs.filter((leg) => leg !== call);
     this._originalTracks.delete(call);
@@ -827,10 +905,7 @@ export default class {
         survivor._conferenceActive = false;
         survivor._conferenceId = null;
 
-        const survivorOriginalTrack = this._originalTracks.get(survivor);
-        if (survivorOriginalTrack && survivor.hasSession()) {
-          survivor.replaceSenderTrack(survivorOriginalTrack, false);
-        }
+        this._restoreOriginalTrack(survivor);
 
         this._restoreCallerAudio(survivor);
       }
@@ -853,23 +928,23 @@ export default class {
       return;
     }
 
-    // The conference continues with the remaining legs. Internal
-    // bookkeeping always ends up pointing at a real remaining leg...
+    // The conference continues with the remaining legs. By now the ended
+    // call has already lost primary ("call.terminated" fires before
+    // "call.ended"), and if it had focus, lwpCallList.removeCall() has
+    // already handed focus to another remaining leg - so a focused leg here
+    // means focus moved with the hang-up. If focus was elsewhere (mid-dial
+    // via the placeholder, or an unrelated call) no leg is focused and it
+    // is left there, rather than yanking the user back into the conference
+    // because a leg they weren't even looking at hung up. Internal
+    // bookkeeping always ends up pointing at a real remaining leg.
     if (call === this._primaryCall) {
-      this._primaryCall = this._legs[0];
-    }
+      const focusedLeg = this._focusedLeg();
 
-    if (wasReallyPrimary) {
-      // ...but UI focus is only actually pulled back to the conference if
-      // the ended leg really was the one focused. If focus had already
-      // moved elsewhere (mid-dial via the placeholder, or an unrelated
-      // call), leave it there rather than yanking the user back into the
-      // conference because a leg they weren't even looking at hung up.
-      const newPrimary = this._primaryCall;
+      this._primaryCall = focusedLeg || this._legs[0];
 
-      newPrimary._setPrimary(false, false);
-
-      this._emit("leg.switched", this, newPrimary, call);
+      if (focusedLeg) {
+        this._emit("leg.switched", this, focusedLeg, call);
+      }
     }
 
     this._emit("leg.removed", this, call);

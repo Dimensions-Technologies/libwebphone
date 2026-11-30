@@ -84,9 +84,9 @@ to three clicks, without ever needing to manually switch to "New Call" in
    instead cancels back to step 1 (unholds the origin call, clears the
    pending flag) - the same empty-target-means-abort convention transfer()
    uses.
-3. **Consultation call established** - with exactly one other held,
-   non-conference call now found (the origin), pressing it again completes
-   the transfer: the origin call is bridged directly to the consultation
+3. **Consultation call established** - while the origin it was placed
+   from is still held and pending (never just any other held call that
+   happens to be around), pressing it again completes the transfer: the origin call is bridged directly to the consultation
    call's far end via a SIP REFER carrying a Replaces header (RFC 3891),
    and both of this end's legs are hung up once the far end confirms. The
    button label switches to "Transfer (complete)" once ready.
@@ -95,7 +95,15 @@ If the consultation call placed in step 2 ends before the transfer
 completes - cancelled while ringing, rejected, hung up, or failed to
 connect - the origin call's pending transfer is abandoned automatically
 (unheld, pending flag cleared), rather than being left stuck showing "Call"
-indefinitely with no consultation call left to place it against.
+indefinitely with no consultation call left to place it against. Likewise,
+if the origin call ends while its transfer is pending, the transfer is
+abandoned: its pending flag is cleared and the consultation call is no
+longer linked to it (so "Complete as Blind Transfer" is no longer offered).
+
+The consultation call is recognised as the first outbound call created
+after step 2's dial - an inbound call arriving while the microphone is
+being acquired is never mistaken for it. If the dial fails, or the transfer
+is cancelled or its origin ends first, nothing is waited on any more.
 
 #### transferAttendedToBlind()
 
@@ -215,8 +223,9 @@ Re-paint / update all render targets.
 | call.primary.transfer.attended.collecting | Invokes updateRenders() to switch the attended transfer button to its "Call" label |
 | call.primary.transfer.attended.cancelled  | Invokes updateRenders() to restore the attended transfer button to its idle label |
 | call.primary.terminated          | Invokes updateRenders() to show call controls relevant to the new call state   |
-| call.terminated                  | If the terminated call was a pending attended transfer's consultation call (see transferAttended()), cancels that transfer on its origin call |
-| conference.started               | Invokes updateRenders() to show split/holdConference, hide transfer, and switch the conference() button label to "Add to Conference" |
+| call.terminated                  | If the terminated call was a pending attended transfer's consultation call (see transferAttended()), cancels that transfer on its origin call; if it was a pending origin, abandons its transfer and unlinks its consultation call |
+| call.created                     | While transferAttended() is placing a consultation call, links the first outbound call created to its origin |
+| call.transfer.attended.cancelled | Stops waiting for a consultation call for that origin                           || conference.started               | Invokes updateRenders() to show split/holdConference, hide transfer, and switch the conference() button label to "Add to Conference" |
 | conference.split                 | Invokes updateRenders() to show transfer, hide split/holdConference, and restore the "Conference" button label |
 | conference.ended                 | Invokes updateRenders() to show transfer, hide split/endConference/holdConference, and restore the "Conference" button label |
 | conference.leg.added             | Invokes updateRenders() to reflect the grown conference (e.g. canConference availability) |
@@ -225,7 +234,7 @@ Re-paint / update all render targets.
 | conference.unhold                | Invokes updateRenders() to show holdConference in place of unholdConference    |
 | conference.caller.muted          | Invokes updateRenders() to show unmuteCaller in place of muteCaller            |
 | conference.caller.unmuted        | Invokes updateRenders() to show muteCaller in place of unmuteCaller            |
-| userAgent.call.failed            | Invokes updateRenders() re-enable any disable HTML elements                    |
+| userAgent.call.failed            | Invokes updateRenders() re-enable any disable HTML elements; also stops waiting for an attended transfer's consultation call whose dial failed |
 
 ## Default Template
 

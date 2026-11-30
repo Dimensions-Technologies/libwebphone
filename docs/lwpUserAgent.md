@@ -100,6 +100,26 @@ Returns:
 | ------- | ------------------------------------------------- |
 | boolean | If true the debugging is enabled, otherwise false |
 
+#### getDebugIgnoredEvents()
+
+Returns a copy of the event names debug mode currently leaves out of the
+console (see `debug_ignored_events` below).
+
+Returns:
+
+| Type     | Description                                  |
+| -------- | -------------------------------------------- |
+| [string] | The current ignore list                      |
+
+#### setDebugIgnoredEvents(events)
+
+| Name   | Type     | Default | Description                                  |
+| ------ | -------- | ------- | -------------------------------------------- |
+| events | [string] |         | Replaces the ignore list; `[]` logs every event |
+
+Takes effect immediately, whether or not debugging is on. A value that isn't
+an array is rejected with a console warning and the defaults are used instead.
+
 #### register()
 
 Request jssip user agent attempt a registration.
@@ -170,6 +190,11 @@ calls first ensuring only one call is active at a time.
 If custom_headers are provided they will be merged with any configured headers.  The
 format of each string should be the full, valid SIP header.  For example: "X-Foo: bar"
 
+Returns the id the new call will have (`lwpCall.getId()`), so a caller can
+recognise its own call when `call.created` fires. The call itself is created
+asynchronously once the local media streams are ready, and may never be
+created if that fails (`userAgent.call.failed`).
+
 #### hangupAll()
 
 Terminates all active calls for this user agent.
@@ -231,7 +256,7 @@ Re-paint / update all render targets.
 | user_agent.custom_headers.register               | array                                                                                                    | []                   | A list of strings to add to every REGISTER request |
 | user_agent.custom_parameters.contact_uri            | object                                                                                                    | []                   | Object with keys representing the header param name and values representing the Contact header param values. |
 | debug                           | boolean                                                                                                   | false                  | The inital value for the debugging option                                                                                                                                                                                                                                                            |
-| debug_ignored_events            | array                                                                                                     | ["timeupdate"]         | Events debug mode will not log to the console. Each entry matches either a whole event name or its last dot delimited segment, so "timeupdate" covers both mediaDevices.audio.output.timeupdate and call.primary.timeupdate. The events are still emitted, only the logging is suppressed.             |
+| debug_ignored_events            | array                                                                                                     | ["timeupdate", "render.rendered", "durationchange", "call.primary.update"] | Events debug mode will not log to the console. An entry matches an event whose full name equals it, or whose name ends with "." followed by the entry - so a bare "timeupdate" silences every event in any namespace ending in .timeupdate (mediaDevices.audio.output.timeupdate, call.primary.timeupdate, ...), and a dotted entry such as "call.primary.update" matches that suffix in any namespace. A supplied array replaces the default list rather than adding to it (use [] to log everything); a value that isn't an array is ignored with a console warning and the defaults are used. Can be changed at runtime with setDebugIgnoredEvents(). The events are still emitted, only the logging is suppressed. |
 | renderTargets                   | array                                                                                                     | []                     | See [lwpRenderer](lwpRenderer.md)                                                                                                                                                                                                                                                                    |
 
 ## Events

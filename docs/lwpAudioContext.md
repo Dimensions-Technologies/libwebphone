@@ -146,13 +146,23 @@ the selection is recorded and announced, but audio plays to the system default
 device. That is now Android (every browser on it, a platform limitation rather
 than an engine one) and Safari before 18.4.
 
-Two things stay on the element path in **both** modes:
+Two things can stay on the element path in **both** modes:
 
-- **DTMF tones** (`tonesGain -> tonesDestinationStream -> audiooutput` element).
-  A context has exactly one sink, and tones deliberately go to the speaker device
-  rather than the ring device. Detuning them is of no consequence - they are
-  synthesised sine used as local keypress feedback, not the DTMF the far end
-  hears.
+- **DTMF tones**, and the call waiting, auto-answer warning and end call beeps
+  that share their bus. They go to the speaker (`audiooutput`) device rather
+  than the ring device, and a context has exactly one sink - so where the two
+  devices differ they reach the speaker over
+  `tonesGain -> tonesDestinationStream -> audiooutput` element. Where the
+  speaker and the ring output are the same device, or the tones have been given
+  a context of their own pointed at the speaker, they play straight out of the
+  context instead and skip the element's extra buffering. Where there is **no**
+  `audiooutput` element at all (no `setSinkId`, as on iOS Safari, or
+  `mediaDevices.audiooutput.enabled: false`) they always play straight out of
+  the context, since the element route would reach nothing. On the element route
+  the element is re-pointed at the tones stream and started again, if anything
+  else has paused or re-pointed it, as each tone or beep is played.
+  Detuning them is of no consequence - they are synthesised sine used as local
+  keypress feedback, not the DTMF the far end hears.
 - **Remote call audio**, which is rendered in lwpCall rather than in this graph
   (`call.useAudioContext` is off by default), for the timing-slip and clipping
   reasons above.
@@ -404,7 +414,15 @@ requestors. If the array is empty after this operation, stop all ringing audio.
 
 #### stopAllRinging()
 
-Stops any ringing audio and resets the array of requestors.
+Stops any ringing audio and resets the array of requestors. A ringtone
+preview, if one is playing, is stopped with it - it is ringer audio on the same
+device. (The last call leaving the queue through
+[stopRinging()](#stopringingrequestid) does not stop a preview.)
+
+> This does **not** stop the [call waiting tone](#call-waiting-tone) - a call
+> waiting behind an established one is not ringing. Code that used to silence
+> every second-call sound with `stopAllRinging()` should call
+> [stopAllCallWaiting()](#stopallcallwaiting) as well.
 
 The ringtone is faded to silence over `channels.ringer.fadeOut` seconds
 (20ms by default) and the source is then stopped, rather than being cut off
@@ -436,7 +454,7 @@ The call waiting counterpart of [startRinging()](#startringingrequestid-ringtone
 
 `ringtoneId` is remembered rather than played: a waiting call takes the ringer over if the call it was waiting behind clears while it is still ringing, and it should then ring with the ringtone its own `Alert-Info` settled on when it arrived, not with whatever is selected by then.
 
-Unlike the ring queue this list has no front and no owner - one beep cycle covers however many calls are waiting. A call added while the cycle is already running is beeped for immediately rather than waiting out the interval in progress; a call that is already waiting is ignored.
+Unlike the ring queue this list has no front and no owner - one beep cycle covers however many calls are waiting. A call added while the cycle is already running is beeped for immediately rather than waiting out the interval in progress; a call that is already waiting is ignored, and leaves an active ringtone preview playing (a new waiting call stops one).
 
 Beeping is subject to `channels.ringer.callWaiting.enabled`. With that off the call is still registered as waiting - so [isCallWaiting()](#iscallwaiting) is true, and the switch to a full ringtone if the established call clears still happens - it is simply presented silently.
 
@@ -576,7 +594,7 @@ Sets the interval between beeps.
 | ------- | ------ | ------- | ------------------------- |
 | seconds | number |         | Seconds between beeps     |
 
-Clamped into `[channels.ringer.callWaiting.intervalMin, channels.ringer.callWaiting.intervalMax]` (10 to 60 by default) rather than rejected, so a value straight out of a number input can be passed through; a value that isn't a number at all leaves the interval alone. Emits `audioContext.channel.ringer.callwaiting.interval` with the value actually applied, and re-renders.
+Clamped into `[channels.ringer.callWaiting.intervalMin, channels.ringer.callWaiting.intervalMax]` (10 to 60 by default) rather than rejected, so a value straight out of a number input can be passed through; a value that isn't a number at all - including `null` and an empty or blank string, such as a cleared input - leaves the interval alone (the default template's input is then put back to the current interval). Emits `audioContext.channel.ringer.callwaiting.interval` with the value actually applied, and re-renders.
 
 Changing it while calls are waiting re-times the **next** beep from now - the cycle isn't restarted, since that would beep again on every step of a slider.
 
@@ -640,7 +658,7 @@ Return:
 
 #### getAlertInfoRingtone(key)
 
-Returns the ringtone id mapped to `key`, or null where the mapping is unset or doesn't exist - the two behave identically when a call arrives.
+Returns the ringtone id mapped to `key`, or null where the mapping is unset or doesn't exist - the two behave identically when a call arrives. Only the mappings themselves are consulted, so a key like `constructor` that names something every JavaScript object inherits is null unless it has actually been mapped.
 
 | Name | Type   | Default | Description                                                                     |
 | ---- | ------ | ------- | --------------------------------------------------------------------------------- |
@@ -661,7 +679,9 @@ Maps an Alert-Info value to a ringtone, adding the mapping if it is new. This is
 | key        | string |         | An Alert-Info value, with or without the surrounding `<>`. Stored lowercased and unwrapped         |
 | ringtoneId | string | null    | The id of an entry in `channels.ringer.files`, or null to clear the mapping back to the selected ringtone |
 
-> Ignored if `key` is empty or the literal `__proto__` (which no plain JavaScript object can hold as an ordinary key, so the mapping could never exist), or if `ringtoneId` is given but doesn't resolve to an entry in `channels.ringer.files` - an id that will never play is a mistake, unlike an intentionally unset mapping. Clearing a mapping does **not** remove it: the built-in rows have to stay in the UI to be re-filled, and [removeAlertInfoMapping()](#removealertinfomappingkey) is how a custom one is deleted. If a call is currently ringing, the change does not interrupt it.
+> Ignored if `key` is empty or the literal `__proto__` (which no plain JavaScript object can hold as an ordinary key, so the mapping could never exist), or if `ringtoneId` is given but doesn't resolve to an entry in `channels.ringer.files` - an id that will never play is a mistake, unlike an intentionally unset mapping. Clearing a mapping does **not** remove it: the built-in rows have to stay in the UI to be re-filled, and [removeAlertInfoMapping()](#removealertinfomappingkey) is how a custom one is deleted. If a call is currently ringing, the change does not interrupt it. A preview started from this key's own row (see [Preview ownership](#preview-ownership)) is stopped, since it was auditioning what the key used to map to. The new ringtone is decoded ahead of time only while `channels.ringer.alertInfo.enabled` and `prewarm` are both on.
+
+> This both adds and updates. The default template's **Add** row does not: it refuses a key that is already mapped - a built-in one included - with the `alertinfoduplicate` message, since that key's existing row is where it is changed.
 
 Return:
 
@@ -677,7 +697,7 @@ Removes a custom mapping entirely.
 | ---- | ------ | ------- | ---------------------------------- |
 | key  | string |         | The Alert-Info value to remove  |
 
-> Ignored for the built-in platform keys - they are fixed rows in the UI. Clear one with `setAlertInfoRingtone(key, null)` instead.
+> Ignored for the built-in platform keys - they are fixed rows in the UI. Clear one with `setAlertInfoRingtone(key, null)` instead. A preview started from the removed row is stopped.
 
 Return:
 
@@ -707,7 +727,9 @@ Plays a ringtone, looping, so it can be auditioned outside of an actual call,
 using a playback path entirely separate from real ringing so it can never
 interfere with (or be interfered with by) an actual ring. Automatically stops
 after `channels.ringer.previewDuration` seconds if not stopped first.
-Starting a real ring (`startRinging()`) also stops any active preview.
+Starting a real ring (`startRinging()`) or a new call waiting
+(`startCallWaiting()`) also stops any active preview, as does
+[stopAllRinging()](#stopallringing).
 
 | Name   | Type   | Default                        | Description                                                    |
 | ------ | ------ | ------------------------------- | --------------------------------------------------------------- |
@@ -949,6 +971,7 @@ Re-paint / update all render targets.
 | alertinfodefault | Use selected ringtone | The option shown for a mapping that is unset, and so uses the selected ringtone |
 | alertinfokey  | Alert-Info value | Names the input a new Alert-Info value is typed into (its placeholder and its accessible name), and heads the key column of the mapping table |
 | alertinfoinvalid | Enter a valid Alert-Info value | Shown against that input when the Add button rejects what is in it - an empty value, or one that cannot be used as a key |
+| alertinfoduplicate | That Alert-Info value already has a ringtone | Shown against that input when the Add button is given a key that is already mapped, built-in keys included - its existing row is where it is changed |
 | alertinfoadd  | Add            | Label for the button that adds a new Alert-Info mapping                |
 | alertinforemove | Remove       | Label for the button that removes a custom Alert-Info mapping          |
 | tonesvolume   | Tones Volume   | Used to label the DTMF (tones) volume control element  |
@@ -961,21 +984,21 @@ Re-paint / update all render targets.
 | ----------------------------------- | -------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | channels.master.show                | boolean  | true    | Should the default template show the master volume control                                                                                           |
 | channels.master.volume              | float    | 1.0     | The initial volume of the master audio, where 0 is muted and 1 is 100%                                                                               |
-| channels.ringer.show                | boolean  | true    | Should the default template show the ringing volume control. The ringtone selector has its own flag (`channels.ringer.ringtones.show`) rather than this one, since the two sit in different [sections](#sections) |
+| channels.ringer.show                | boolean  | true    | Should the default template show the ringing volume control. The ringtone selector has its own flag (`channels.ringer.ringtones.show`), since the two sit in different [sections](#sections) - but that flag follows this one unless it is set itself, so `false` here still hides the selector as it did before the flag existed |
 | channels.ringer.volume              | float    | 1.0     | The initial volume of the ringing audio, where 0 is muted and 1 is 100%                                                                              |
 | channels.ringer.connectToMaster     | boolean  | true    | Connects `ringerGain` to `masterGain`, so the ringtone's volume is also scaled by the current master volume. **Leave this on:** `masterGain` is the only route to the ring output element, so setting it false does not merely unlink the two volumes, it disconnects the ringer from the output entirely and nothing is heard. (Same is true of `channels.preview.connectToMaster`; `remote` and `tones` have their own paths.) |
 | channels.ringer.files               | array    | see below | Selectable ringtones bundled with the library: `[{ id, name, dataUri }, ...]`, generated from `assets/sounds/*.wav` by `npm run ringtones:build`. Config is merged with lodash `merge`, which merges arrays by index rather than replacing them - a shorter custom `files` array supplied via config will not fully remove the bundled defaults, it merges element-by-element against them. To fully replace the list, override every index (i.e. supply an array at least as long as the default). The defaults are copied per instance, so doing this affects only the instance you pass it to |
 | channels.ringer.selected            | string   | `"ring01"` (falls back to the first entry in `channels.ringer.files` if that id isn't present) | Which ringtone is currently selected, by id. Change at runtime with `selectRingtone(id)`. Validated against `channels.ringer.files` on construction and on every `selectRingtone(id)` call, so this always resolves to a real bundled file |
-| channels.ringer.ringtones.show      | boolean  | true    | Should the default template show the [ringtones section](#sections) - the ringtone selector, its preview button and, subject to the flag below, the Alert-Info controls. Only relevant to a target rendering the whole template: one that names a `section` has already said which it wants |
+| channels.ringer.ringtones.show      | boolean  | `channels.ringer.show` | Should the default template show the [ringtones section](#sections) - the ringtone selector, its preview button and, subject to the flag below, the Alert-Info controls. Only relevant to a target rendering the whole template: one that names a `section` has already said which it wants |
 | channels.ringer.alertInfo.show      | boolean  | true    | Should the default template show the Alert-Info ringtone controls - the two platform selectors, any custom mappings and the row for adding one. These render inside the ringtones section, below the ringtone selector, so `channels.ringer.ringtones.show` hides them along with it |
 | channels.ringer.alertInfo.enabled   | boolean  | true    | Whether an inbound call's `Alert-Info` header is consulted at all. With this false every call rings with `channels.ringer.selected`, but the mappings remain readable and editable, so a host app can build its UI before switching the behaviour on |
-| channels.ringer.alertInfo.mappings  | object   | `{"alert-internal": null, "alert-external": null}` | Alert-Info value -> ringtone id, or null for "use the selected ringtone". An object rather than an array so a host app's config merges key-by-key (unlike `files` above, which lodash `merge` combines by index), and so key order gives a stable match precedence. Keys are lowercased and unwrapped of `<>` on construction; a mapping pointing at an id that isn't in `channels.ringer.files` is cleared to null. Edit at runtime with [setAlertInfoRingtone()](#setalertinforingtonekey-ringtoneid) - the library does not persist them |
+| channels.ringer.alertInfo.mappings  | object   | `{"alert-internal": null, "alert-external": null}` | Alert-Info value -> ringtone id, or null for "use the selected ringtone". An object rather than an array so a host app's config merges key-by-key (unlike `files` above, which lodash `merge` combines by index), and so key order gives a stable match precedence. Keys are lowercased and unwrapped of `<>` on construction; a mapping pointing at an id that isn't in `channels.ringer.files` keeps its key but is cleared to null (so it uses the selected ringtone), with a `console.warn` naming it - the id is ignored, as [setAlertInfoRingtone()](#setalertinforingtonekey-ringtoneid) refuses it. Passing `channels.ringer.alertInfo: null` is the same as not passing it: the defaults apply. Edit at runtime with [setAlertInfoRingtone()](#setalertinforingtonekey-ringtoneid) - the library does not persist them |
 | channels.ringer.alertInfo.builtin   | array    | `["alert-internal", "alert-external"]` | The platform-defined keys. These always have a mapping row (added back if a config's `mappings` omits them), are always matched before any custom key, and cannot be removed - only cleared. The default template gives the two defaults their own labelled selectors; any further key added here renders in the custom list, minus its remove button |
 | channels.ringer.alertInfo.matchMode | string   | token   | How a key is matched against an `Alert-Info` value. `"token"` matches the key as a whole word anywhere in the value, covering both `<alert-internal>` and URI forms like `<sip:x@pbx>;info=alert-internal`, while keeping `alert-internal` distinct from `alert-internal-2`. `"exact"` compares the whole value, after stripping the surrounding `<>` |
 | channels.ringer.alertInfo.matcher   | function | null    | `(alertInfoValues, mappings) => key \| null`, replacing the matching above entirely. `alertInfoValues` arrives trimmed and lowercased, `mappings` is [getAlertInfoMappings()](#getalertinfomappings), and the returned key is normalised the same way a configured one is. A throw out of it is caught and treated as "no match" - the call rings with `channels.ringer.selected` and `audioContext.channel.ringer.alertinfo.error` is emitted, rather than the exception escaping into the ringing path |
 | channels.ringer.alertInfo.prewarm   | boolean  | true    | Decode the mapped ringtones up front, rather than making the first call that needs one wait on `decodeAudioData`. Costs roughly half a megabyte per *distinct* mapped ringtone, so it stays proportional to how many are actually configured. With this off a mapped ringtone is decoded on demand and released once the ring ends |
 | channels.ringer.callWaiting.show    | boolean  | true    | Should the default template show the [call waiting section](#sections) - the enable checkbox and, while enabled, the interval input                  |
-| channels.ringer.callWaiting.enabled | boolean  | true    | Whether a call arriving while another is established is announced with the [call waiting tone](#call-waiting-tone). With this false that call is presented **silently** - it does not fall back to ringing over the established call. Change at runtime with [setCallWaitingEnabled()](#setcallwaitingenabledenabled) |
+| channels.ringer.callWaiting.enabled | boolean  | true    | Whether a call arriving while another is established is announced with the [call waiting tone](#call-waiting-tone). With this false that call is presented **silently** - it does not fall back to ringing over the established call. Change at runtime with [setCallWaitingEnabled()](#setcallwaitingenabledenabled). Passing `channels.ringer.callWaiting: null` is the same as not passing it: the defaults apply |
 | channels.ringer.callWaiting.interval | integer | 30      | Seconds between call waiting beeps. Clamped into `[intervalMin, intervalMax]` on construction and on every [setCallWaitingInterval()](#setcallwaitingintervalseconds) |
 | channels.ringer.callWaiting.intervalMin | integer | 10   | The shortest interval that can be set. Raise or lower it to widen the range a host application's UI offers                                            |
 | channels.ringer.callWaiting.intervalMax | integer | 60   | The longest interval that can be set                                                                                                                 |
@@ -999,7 +1022,7 @@ Re-paint / update all render targets.
 | channels.ringer.endCallTone.type    | string   | "sine"  | Oscillator type |
 | channels.ringer.endCallTone.fadeIn  | float    | 0.01    | Declick ramp up, in seconds |
 | channels.ringer.endCallTone.fadeOut | float    | 0.02    | Declick ramp down, in seconds |
-| channels.ringer.callWaiting.volume  | float    | 0.4    | The level of the beep on the speaker (`audiooutput`) device. Master volume still applies on top; the ringer volume does not, since the beep does not go to the ring output. Well below full scale because it plays into a headset someone is already holding a conversation on - for reference the DTMF feedback tones on the same device sit at 0.15, and those are not competing with anything |
+| channels.ringer.callWaiting.volume  | float    | 0.25    | The level of the beep on the speaker (`audiooutput`) device, between 0 and 1. A value that isn't a number - `null` and `""` included - falls back to the default rather than muting it. Master volume still applies on top; the ringer volume does not, since the beep does not go to the ring output. Well below full scale because it plays into a headset someone is already holding a conversation on - for reference the DTMF feedback tones on the same device sit at 0.15, and those are not competing with anything |
 | channels.ringer.callWaiting.frequency | integer | 440    | The frequency of the beep                                                                                                                            |
 | channels.ringer.callWaiting.duration | float   | 0.25    | The duration, in seconds, of one beep. Raised to `fadeIn + fadeOut` if set shorter than the two fades together                                        |
 | channels.ringer.callWaiting.type    | string   | sine    | The waveform to generate (sine, square, sawtooth, triangle). Anything else falls back to sine - an unknown value throws when assigned to the oscillator, and there is no fallback path for the beep |
@@ -1011,7 +1034,7 @@ Re-paint / update all render targets.
 | channels.tones.show                 | boolean  | true    | Should the default template show the DTMF playback tones volume control                                                                              |
 | channels.tones.volume               | float    | 0.15    | The initial volume of the DTMF playback tones                                                                                                        |
 | channels.tones.duration             | float    | 0.15    | Duration, in seconds, that the DTMF playback tones should be audible for                                                                             |
-| channels.tones.connectToMaster      | boolean  | true    | **Currently ignored.** The DTMF tones have their own stream (`tonesGain -> tonesDestinationStream -> audiooutput` element) and never route through `masterGain`; master volume reaches them by being mirrored onto that element's `.volume` instead. Long-standing, not specific to the ringtone work |
+| channels.tones.connectToMaster      | boolean  | true    | Whether the master volume scales the tones channel - the DTMF tones and the call waiting, auto-answer warning and end call beeps. The channel has its own route to the speaker and never passes through `masterGain`, so this is applied by hand rather than by a connection: the master level is written to the `audiooutput` element's `.volume` and to the direct route's gain (see [Output device routing](#output-device-routing)). With it false the tones play at their own levels whatever the master volume |
 | channels.remote.show                | boolean  | true    | Should the default template show the remote (call) volume                                                                                            |
 | channels.remote.volume              | float    | 1.0     | The initial volume of any remote audio (call)                                                                                                        |
 | channels.remote.connectToMaster     | boolean  | false   | Should the remote audio (calls) play through the master channel                                                                                      |
@@ -1030,6 +1053,17 @@ Re-paint / update all render targets.
 | volumeMax                           | integer  | 100     | The maximum value when converting the volume between floats and integers                                                                             |
 | volumeMin                           | integer  | 0       | The minimum value when converting the volume between floats and integers                                                                             |
 | renderTargets                       | array    | []      | See [lwpRenderer](lwpRenderer.md)                                                                                                                    |
+
+> **Migrating from the generated ring tone.** Ringing used to be synthesised -
+> a carrier modulated on an on/off cadence - and configured with
+> `channels.ringer.onTime`, `offTime`, `carrier.frequency`,
+> `modulator.frequency` and `modulator.amplitude`. It is now a decoded ringtone
+> (see `channels.ringer.files` and `channels.ringer.selected`), and those keys
+> no longer have any effect. They are still accepted, so an old config does not
+> break, but a `console.warn` naming them is logged once at construction. To
+> change how ringing sounds, choose a ringtone with `channels.ringer.selected`
+> or [selectRingtone()](#selectringtoneid), or supply your own in
+> `channels.ringer.files`.
 
 ## Events
 
@@ -1070,14 +1104,15 @@ Re-paint / update all render targets.
 | audioContext.ringtone.play.error      | error, sink info (object)        | Emitted when startRinging() cannot play: either the AudioContext was not running (typically the browser's autoplay policy, still awaiting a user gesture) or the ringtone failed to decode - the Error message says which. The ring session itself is unaffected, this is purely informational, and if the context does resume later the ring is started then (see startAudioContext()). The second argument is [getOutputSinkInfo()](#getoutputsinkinfo), included so a failure to ring is diagnosable without a second round trip |
 | audioContext.sink.changed             | sink info (object)               | Emitted when ring output moves to a different device in **context** mode, carrying [getOutputSinkInfo()](#getoutputsinkinfo). Not emitted in element mode - there the device belongs to the element and `mediaDevices.ring.output.changed` is the event to watch |
 | audioContext.ring.output.secondary.enabled | enabled (boolean)           | Emitted when the [secondary ring output](#secondary-ring-output) path is switched on or off, which happens when the `ringoutput2` device selection moves to or away from `"none"` |
-| audioContext.sink.error               | error                            | Emitted when the safety-net sync of the ring output sink fails (see [setRingOutputSinkId()](#setringoutputsinkiddeviceid)). A sink change requested through mediaDevices reports as `mediaDevices.ring.output.error` instead |
+| audioContext.sink.error               | error                            | Emitted when the safety-net sync of the ring output sink fails (see [setRingOutputSinkId()](#setringoutputsinkiddeviceid)), or when re-applying a ring output selection that was held back while it was audible fails (see `mediaDevices.devices.loaded` under [Consumed](#consumed)). A sink change requested through mediaDevices reports as `mediaDevices.ring.output.error` instead |
+| audioContext.tones.element.play.error | error                            | Emitted when the `audiooutput` element carrying the tones could not be started - typically the browser refusing playback without a user gesture. Only on the element route (see [Output device routing](#output-device-routing)); the next tone tries again |
 | audioContext.ringtone.preview.error   | error                            | Emitted when previewRingtone() cannot play, for the same two reasons and with the same Error messages - the preview is automatically stopped/rolled back (see stopRingtonePreview()) so the UI doesn't show "Stop" while nothing is playing. Unlike ringing, a preview is not retried if the context resumes later |
 | audioContext.channel.tones.volume     | volume (integer between 0 and 1) | Emitted when the tones channel volume is updated                       |
 | audioContext.channel.remote.volume    | volume (integer between 0 and 1) | Emitted when the remote channel volume is updated                      |
 | audioContext.channel.preview.volume   | volume (integer between 0 and 1) | Emitted when the preview channel volume is updated                     |
 | audioContext.stream.local.changed     | volume (integer between 0 and 1) | Emitted when the stream used for the preview loopback audio is updated |
 | audioContext.stream.remote.changed    | volume (integer between 0 and 1) | Emitted when the stream used for the remote audio is updated           |
-| audioContext.render.section.unknown   | section (string)                 | Emitted when a render target names a [section](#sections) that does not exist. The target still renders, with the full default template - this is what says the name was not understood, rather than it being silently ignored |
+| audioContext.render.section.unknown   | section (string)                 | Emitted when a render target names a [section](#sections) that does not exist. The target still renders, with the full default template - this is what says the name was not understood, rather than it being silently ignored. Emitted on a later tick rather than from inside `renderAddTarget()`, so it also reaches a listener attached just after construction, for targets given in `renderTargets` |
 
 ### Consumed
 
@@ -1093,10 +1128,10 @@ Re-paint / update all render targets.
 | dialpad.tones.play                      | Invokes playTones                                                         |
 | mediaDevices.streams.started            | Updates the local source stream                                           |
 | mediaDevices.streams.stopped            | Removes the local source stream                                           |
-| mediaDevices.devices.loaded             | In **context** mode, applies the ring output device selection to the context's sink if it isn't already there. A safety net for ordering, not the main path: lwpMediaDevices is constructed (and starts enumerating) before this class exists, so a selection settled during that enumeration can predate the context that now owns the sink |
+| mediaDevices.devices.loaded             | In **context** mode, applies the ring output device selection to the context's sink if it isn't already there. A safety net for ordering, not the main path: lwpMediaDevices is constructed (and starts enumerating) before this class exists, so a selection settled during that enumeration can predate the context that now owns the sink. A set already in flight to the same device counts as already there, so startup does not apply it twice. lwpMediaDevices holds a ring output selection back while ring output is audible (a ring, a ringtone preview, the preview tone or loopback); once the last of those stops, any selection it held back - for `ringoutput` in element mode, and for `ringoutput2` - is applied through `mediaDevices.changeDevice()` |
 | mediaDevices.audio.input.changed        | Updates the local source stream                                           |
 | keydown                                 | Used to detect key presses on the document for the shortcut functionality |
-| audioContext.channel.master.volume      | Invokes updateRenders() to show the new value, and mirrors the volume onto the `audiooutput` media element (the DTMF tones path, which is fed by its own stream rather than through masterGain) |
+| audioContext.channel.master.volume      | Invokes updateRenders() to show the new value, and moves the secondary ring output's stand-in for `masterGain`. The tones channel's master level (the `audiooutput` element's volume and the direct route's gain) is applied by changeVolume() itself, subject to `channels.tones.connectToMaster` |
 | audioContext.channel.ringer.volume      | Invokes updateRenders() to show the new value. Nothing else to sync by hand - changeVolume() writes straight to `ringerGain`, and master scaling comes from `ringerGain -> masterGain` |
 | audioContext.channel.tones.volume       | Invokes updateRenders() to show the new value                             |
 | audioContext.channel.preview.volume     | Invokes updateRenders() to show the new value                             |

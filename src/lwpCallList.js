@@ -161,11 +161,34 @@ export default class extends lwpRenderer {
     this._emit("calls.removed", this, terminatedCall);
 
     if (terminatedCall.isPrimary()) {
+      // If the focused call was a conference leg, focus stays with the
+      // conference: hand it to another remaining leg rather than whichever
+      // call happens to come first in the list (which could be an
+      // unrelated held call, leaving the still-live conference unfocused).
+      // Its streams are already connected, so - like switchLeg() - only
+      // the flag flips. lwpConference's own leg-ended handling runs after
+      // this ("call.terminated" fires before "call.ended") and picks up
+      // the new focus from here.
+      const conference = this._libwebphone.getConference();
+      const nextLeg =
+        conference && conference.isLeg(terminatedCall)
+          ? conference.getLegs().find((call) => {
+              return (
+                call !== terminatedCall &&
+                call.hasSession() &&
+                this._calls.includes(call)
+              );
+            })
+          : null;
+
       const withSession = this._calls.find((call) => {
         return call.hasSession();
       });
 
-      if (withSession) {
+      if (nextLeg) {
+        nextLeg._setPrimary(false, false);
+        this._emit("calls.changed", this, nextLeg, terminatedCall);
+      } else if (withSession) {
         withSession._setPrimary(false);
         this._emit("calls.changed", this, withSession, terminatedCall);
       } else {
@@ -249,6 +272,10 @@ export default class extends lwpRenderer {
       this.updateRenders();
     });
     this._libwebphone.on("call.unmuted", () => {
+      this.updateRenders();
+    });
+    // A P-Asserted-Identity in a mid-call UPDATE revised the caller ID.
+    this._libwebphone.on("call.remoteIdentity.updated", () => {
       this.updateRenders();
     });
     this._libwebphone.on("conference.started", () => {
@@ -350,7 +377,7 @@ export default class extends lwpRenderer {
         <input type="radio" id="{{by_name.calls.elementName}}{{callId}}"  name="{{by_name.calls.elementName}}" value="{{callId}}">
         {{/primary}}
 
-        <label for="{{by_name.calls.elementName}}{{callId}}">{{remoteIdentity}}
+        <label for="{{by_name.calls.elementName}}{{callId}}">{{#remoteIdentityOverride}}{{remoteIdentityOverride}}{{/remoteIdentityOverride}}{{^remoteIdentityOverride}}{{remoteIdentity}}{{/remoteIdentityOverride}}
           <ul>
             <li>call id: {{callId}}</li>
             <li>primary: {{primary}}</li>

@@ -1,5 +1,6 @@
 "use strict";
 
+import * as JsSIP from "jssip";
 import lwpUtils from "./lwpUtils";
 import prettyMilliseconds from "pretty-ms";
 
@@ -21,7 +22,7 @@ export default class {
 
     // Attach SDP munging handler if session is present
     if (session && typeof session.on === 'function') {
-      session.on('sdp', (e) => {
+      this._bindSession('sdp', (e) => {
         if (e.originator !== 'local') return;
         const prefs = this._codecPreferences || {};
         ['audio', 'video'].forEach(kind => {
@@ -416,20 +417,28 @@ export default class {
    */
   getAlertInfo() {
     const session = this._getSession();
-    const request = session ? session._request : null;
 
-    if (!request) {
+    if (!session) {
       return [];
     }
 
-    // Both JsSIP request shapes implement this - OutgoingRequest for a call we
-    // placed, IncomingMessage for one we received - so the check is only
-    // against _request being something else entirely.
-    if (typeof request.getHeaders != "function") {
-      return [];
+    // Read once per call and cached: the INVITE never changes, and summary()
+    // calls this on every render, which otherwise reached into JsSIP's
+    // private _request each time.
+    if (this._alertInfo === undefined) {
+      const request = session._request;
+
+      // Both JsSIP request shapes implement this - OutgoingRequest for a call
+      // we placed, IncomingMessage for one we received - so the check is only
+      // against _request being something else entirely.
+      if (!request || typeof request.getHeaders != "function") {
+        return [];
+      }
+
+      this._alertInfo = request.getHeaders("Alert-Info");
     }
 
-    return request.getHeaders("Alert-Info");
+    return this._alertInfo.slice();
   }
 
   /**
@@ -482,6 +491,13 @@ export default class {
     }
   }
 
+  /**
+   * The caller identity the PBX asserted mid-call in the P-Asserted-Identity
+   * header of an in-dialog UPDATE (e.g. on retrieving a call from park), or
+   * null if none has arrived. The string form is the URI's user part only -
+   * not remoteIdentity()'s "display_name (uri_user)" form; details returns
+   * { display_name, uri_user }. Cleared when the call is destroyed.
+   */
   remoteIdentityOverride(details = false) {
     if (!this._remoteIdentityOverride) {
       return null;
@@ -545,7 +561,27 @@ export default class {
   unhold() {
     if (this.hasSession()) {
       this._getSession().unhold();
+      // Also run here, not only from the "unhold" binding: JsSIP declines an
+      // unhold (no event) while a re-offer is still in flight, and both
+      // calls are idempotent. Both follow JsSIP's actual local hold state, so
+      // a declined unhold leaves the encoder paused and the tracks disabled
+      // (_updateStreams() would re-enable video JsSIP disabled for the hold).
+      if (!this.isOnHold(true).local) {
+        this._updateStreams();
+      }
+      this._syncAudioSenderActive();
     }
+  }
+
+  /**
+   * Pauses the audio encoder while JsSIP considers this call locally held,
+   * and resumes it otherwise. Driven from JsSIP's own hold state rather than
+   * from whichever event happened to fire, so every caller (hold/unhold
+   * events of either originator, unhold(), a sender added while held) lands
+   * on the same answer.
+   */
+  _syncAudioSenderActive() {
+    this._setAudioSenderActive(!this.isOnHold(true).local);
   }
 
   _setAudioSenderActive(active) {
@@ -556,12 +592,25 @@ export default class {
     const peerConnection = this.getPeerConnection();
     if (!peerConnection) return;
 
+    if (
+      peerConnection.signalingState == "closed" ||
+      peerConnection.connectionState == "closed"
+    ) {
+      return;
+    }
+
     peerConnection.getSenders().forEach((sender) => {
       if (!sender.track || sender.track.kind !== "audio") return;
       try {
         const params = sender.getParameters();
+        // No encodings means nothing negotiated yet to pause. Inventing one
+        // ([{}]) only guarantees setParameters() rejects with
+        // InvalidModificationError, since the encoding count can't change.
         if (!params.encodings || !params.encodings.length) {
-          params.encodings = [{}];
+          return;
+        }
+        if (params.encodings.every((enc) => enc.active === active)) {
+          return;
         }
         params.encodings.forEach((enc) => {
           enc.active = active;
@@ -659,6 +708,19 @@ export default class {
           // original call just sat there regardless of the outcome.
           const referSubscriber = this._getSession().refer(target);
 
+          if (!referSubscriber) {
+            // JsSIP's refer() returns false rather than a subscriber when the
+            // session isn't in a state that can send one (not yet / no longer
+            // confirmed) - treated as the REFER failing outright.
+            if (autoHold) {
+              this.unhold();
+            }
+            this._emit("transfer.failed", this, target);
+            this._emit("transfer.complete", this, target);
+
+            return;
+          }
+
           referSubscriber.on("accepted", () => {
             // The referred-to call was answered - this leg's job is done,
             // the same way a desk phone releases itself once a blind
@@ -734,11 +796,12 @@ export default class {
   }
 
   /**
-   * Aborts an attendedTransferStart() still waiting on a consultation call
-   * (e.g. the user changed their mind before dialing one), unholding this
-   * call again. No-ops once a consultation call already exists - at that
-   * point completing or abandoning the transfer is the consultation call's
-   * own hangup()/attendedTransfer() to decide, not this one's.
+   * Aborts a pending attendedTransferStart() - typically before a
+   * consultation call was dialed, or when the user retrieves this call while
+   * consulting - clearing isAttendedTransferPending() and, if autoUnhold,
+   * unholding this call again. Does not check for, or act on, a
+   * consultation call that may already exist. No-ops (returns false) only if
+   * no transfer is pending.
    */
   attendedTransferCancel(autoUnhold = true) {
     if (!this.isAttendedTransferPending()) {
@@ -1095,26 +1158,141 @@ export default class {
       return;
     }
 
-    const senders = peerConnection.getSenders();
-    const sender = senders.find((sender) => {
-      const track = sender.track;
-      if (track) {
-        return track.kind == newTrack.kind;
-      }
-    });
+    const sender = this._findSender(peerConnection, newTrack.kind);
 
     if (sender) {
-      sender.replaceTrack(newTrack).then(() => {
+      // replaceTrack() keeps the sender's encoding parameters, so a paused
+      // encoder (see _setAudioSenderActive()) stays paused.
+      return sender.replaceTrack(newTrack).then(() => {
         if (renegotiate) {
           this.renegotiate();
         }
       });
     } else {
       peerConnection.addTrack(newTrack);
+      if (newTrack.kind == "audio") {
+        // A brand-new sender comes up active - re-apply the hold pause to it.
+        this._syncAudioSenderActive();
+      }
       if (renegotiate) {
         this.renegotiate();
       }
+      return Promise.resolve();
     }
+  }
+
+  /**
+   * Hands this call a hot-plugged input device's track. lwpMediaDevices
+   * emits its shared master track, so the call takes its own clone - as it
+   * does on answer (lwpMediaDevices._createCallStream()) - or toggling
+   * track.enabled to mute this call would mute every call, and stopping
+   * this call's tracks on hangup would kill the microphone for all of them.
+   * The clone is enabled per this call's primary/mute state, and the
+   * replaced track - this call's own clone - is stopped once swapped out so
+   * the old device is released.
+   */
+  _replaceInputTrack(masterTrack) {
+    const peerConnection = this.getPeerConnection();
+    const sender = peerConnection
+      ? this._findSender(peerConnection, masterTrack.kind)
+      : null;
+    const oldTrack = sender ? sender.track : null;
+    const track = masterTrack.clone();
+
+    // The same state _connectStreams()/_disconnectStreams(), the mute
+    // handling and JsSIP's hold leave a sender track in: live only while
+    // primary, unmuted and not held.
+    track.enabled =
+      this.isPrimary() &&
+      !this.isMuted(true)[masterTrack.kind] &&
+      !this.isOnHold();
+
+    const replaced = this.replaceSenderTrack(track);
+
+    if (!replaced) {
+      track.stop();
+      return;
+    }
+
+    replaced
+      .then(() => {
+        if (oldTrack && oldTrack !== masterTrack) {
+          oldTrack.stop();
+        }
+      })
+      .catch((error) => {
+        if (!sender || sender.track !== track) {
+          track.stop();
+        }
+        this._emit("error", this, error);
+      });
+  }
+
+  /**
+   * The sender for a track kind: the one carrying a track of that kind, or
+   * failing that one emptied by _clearSenderTrack() whose transceiver still
+   * sends - reusing it puts a replugged device back on the same m-line with
+   * no renegotiation, where addTrack() would add a second m-line (a
+   * transceiver that has already sent is never reused by addTrack()).
+   */
+  _findSender(peerConnection, kind) {
+    const withTrack = peerConnection.getSenders().find((sender) => {
+      return sender.track && sender.track.kind == kind;
+    });
+
+    if (withTrack || typeof peerConnection.getTransceivers != "function") {
+      return withTrack || null;
+    }
+
+    const emptied = peerConnection.getTransceivers().find((transceiver) => {
+      return (
+        !transceiver.stopped &&
+        !transceiver.sender.track &&
+        transceiver.receiver &&
+        transceiver.receiver.track &&
+        transceiver.receiver.track.kind == kind &&
+        (transceiver.direction == "sendrecv" ||
+          transceiver.direction == "sendonly")
+      );
+    });
+
+    return emptied ? emptied.sender : null;
+  }
+
+  /**
+   * Stops sending a kind without renegotiating: the sender is emptied with
+   * replaceTrack(null), so its transceiver (and m-line) stay as they are for
+   * a replacement track to reuse - see _findSender(). Used when the input
+   * device is lost; this call's own clone is stopped to release it.
+   */
+  _clearSenderTrack(kind) {
+    const peerConnection = this.getPeerConnection();
+    if (
+      !peerConnection ||
+      peerConnection.signalingState == "closed" ||
+      peerConnection.connectionState == "closed"
+    ) {
+      return;
+    }
+
+    const sender = peerConnection.getSenders().find((sender) => {
+      return sender.track && sender.track.kind == kind;
+    });
+
+    if (!sender) {
+      return;
+    }
+
+    const oldTrack = sender.track;
+
+    sender
+      .replaceTrack(null)
+      .then(() => {
+        oldTrack.stop();
+      })
+      .catch((error) => {
+        this._emit("error", this, error);
+      });
   }
 
   removeSenderTrack(kind) {
@@ -1276,19 +1454,25 @@ export default class {
       },
     };
 
+    // Kept so _destroyCall() can remove them again - see
+    // _destroyElementEventBindings().
+    this._elementEventBindings = [];
+
     Object.keys(this._streams).forEach((type) => {
       Object.keys(this._streams[type].elements).forEach((kind) => {
         const element = this._streams[type].elements[kind];
 
         lwpUtils.mediaElementEvents().forEach((eventName) => {
-          element.addEventListener(eventName, (event) => {
+          const handler = (event) => {
             this._emit(
               type + "." + kind + "." + eventName,
               this,
               element,
               event
             );
-          });
+          };
+          this._elementEventBindings.push({ element, eventName, handler });
+          element.addEventListener(eventName, handler);
         });
 
         if (this._config.useAudioContext) {
@@ -1309,6 +1493,10 @@ export default class {
   }
 
   _initEventBindings() {
+    // Unbind anything a previous run registered rather than orphaning it by
+    // overwriting the registries.
+    this._destroyEventBindings();
+
     this._libwebphoneEventBindings = [];
     this._documentEventBindings = [];
 
@@ -1330,7 +1518,7 @@ export default class {
         // this same event, so replacing the sender here would fight it.
         if (this.hasSession() && !this.isInConference()) {
           if (newTrack) {
-            this.replaceSenderTrack(newTrack.track);
+            this._replaceInputTrack(newTrack.track);
           } else {
             this.removeSenderTrack("audio");
           }
@@ -1341,10 +1529,25 @@ export default class {
       "mediaDevices.video.input.changed",
       (lwp, mediaDevices, newTrack) => {
         if (this.hasSession() && newTrack) {
-          this.replaceSenderTrack(newTrack.track);
+          this._replaceInputTrack(newTrack.track);
         }
       }
     );
+    // The last device of a kind was unplugged and nothing replaced it: drop
+    // the dead sender track rather than keep sending from a device that is
+    // gone. Emptied rather than removed, so a replugged device goes back on
+    // the same m-line (see _findSender()). As above, lwpConference owns the
+    // sender while in a conference.
+    bind("mediaDevices.audio.input.lost", () => {
+      if (this.hasSession() && !this.isInConference()) {
+        this._clearSenderTrack("audio");
+      }
+    });
+    bind("mediaDevices.video.input.lost", () => {
+      if (this.hasSession()) {
+        this._clearSenderTrack("video");
+      }
+    });
     bind(
       "mediaDevices.audio.output.changed",
       (lwp, mediaDevices, preferedDevice) => {
@@ -1375,20 +1578,20 @@ export default class {
     if (this.hasPeerConnection()) {
       const peerConnection = this.getPeerConnection();
       this._emit("peerconnection", this, peerConnection);
-      peerConnection.addEventListener("track", (...event) => {
+      this._bindPeerConnection(peerConnection, "track", (...event) => {
         this._emit("peerconnection.add.track", this, ...event);
         this._updateStreams();
       });
-      peerConnection.addEventListener("removestream", (...event) => {
+      this._bindPeerConnection(peerConnection, "removestream", (...event) => {
         this._emit("peerconnection.remove.track", this, ...event);
         this._updateStreams();
       });
     }
     if (this.hasSession()) {
-      this._getSession().on("progress", (...event) => {
+      this._bindSession("progress", (...event) => {
         this._emit("progress", this, ...event);
       });
-      this._getSession().on("connecting", () => {
+      this._bindSession("connecting", () => {
         // Mute video and audio after the local media stream is added into RTCSession
         //
         // Muted here rather than after answering, for the same reason
@@ -1404,61 +1607,46 @@ export default class {
           video: this._config.startWithVideoMuted,
         });
       });
-      this._getSession().on("confirmed", (...event) => {
+      this._bindSession("confirmed", (...event) => {
         this._answerTime = new Date();
         this._emit("ringing.stopped", this);
         this._emit("established", this, ...event);
       });
-      this._getSession().on("newDTMF", (...event) => {
+      this._bindSession("newDTMF", (...event) => {
         this._emit("receive.dtmf", this, ...event);
       });
-      this._getSession().on("newInfo", (...event) => {
+      this._bindSession("newInfo", (...event) => {
         this._emit("receive.info", this, ...event);
       });
-      this._getSession().on("hold", (event) => {
+      // Only a locally-initiated hold pauses our encoder: _syncAudioSenderActive()
+      // reads JsSIP's local hold flag, so a remote hold/unhold leaves it as is.
+      // When the far end holds us, our SDP answer goes recvonly/inactive and
+      // the browser stops sending anyway.
+      this._bindSession("hold", (event) => {
         this._emit("hold", this, event);
-        if (event.originator === "local") {
-          this._setAudioSenderActive(false);
-        }
+        this._syncAudioSenderActive();
       });
-      this._getSession().on("unhold", (event) => {
+      this._bindSession("unhold", (event) => {
         this._emit("unhold", this, event);
         if (event.originator === "local") {
           this._updateStreams();
-          this._setAudioSenderActive(true);
         }
+        this._syncAudioSenderActive();
       });
-      this._getSession().on("update", (event) => {
-        console.log("[lwpCall:update] SIP UPDATE received", event.request);
-        const paiHeaders = event.request && event.request.headers["P-Asserted-Identity"];
-        const rawPai = paiHeaders && paiHeaders[0] && paiHeaders[0].raw;
-        console.log("[lwpCall:update] P-Asserted-Identity raw value:", rawPai);
-        if (rawPai) {
-          const match = rawPai.match(/^"?([^"<]*?)"?\s*<sip:([^@>]+)@/i);
-          if (match) {
-            const display_name = match[1].trim() || null;
-            const uri_user = match[2];
-            console.log("[lwpCall:update] P-Asserted-Identity parsed", { display_name, uri_user });
-            this._remoteIdentityOverride = { display_name, uri_user };
-            this._emit("remoteIdentity.updated", this);
-          } else {
-            console.log("[lwpCall:update] P-Asserted-Identity could not be parsed:", rawPai);
-          }
-        } else {
-          console.log("[lwpCall:update] SIP UPDATE has no P-Asserted-Identity header");
-        }
+      this._bindSession("update", (event) => {
+        this._applyAssertedIdentity(event.request);
       });
-      this._getSession().on("muted", (...event) => {
+      this._bindSession("muted", (...event) => {
         this._emit("muted", this, ...event);
       });
-      this._getSession().on("unmuted", (...event) => {
+      this._bindSession("unmuted", (...event) => {
         this._emit("unmuted", this, ...event);
       });
-      this._getSession().on("ended", (...event) => {
+      this._bindSession("ended", (...event) => {
         this._destroyCall();
         this._emit("ended", this, ...event);
       });
-      this._getSession().on("failed", (...event) => {
+      this._bindSession("failed", (...event) => {
         this._destroyCall();
         if (this._noUsableMedia && event[0]) {
           // Rewrite the generic "Rejected" cause JsSIP always reports for
@@ -1471,14 +1659,14 @@ export default class {
         }
         this._emit("failed", this, ...event);
       });
-      this._getSession().on("peerconnection", (...data) => {
+      this._bindSession("peerconnection", (...data) => {
         const peerConnection = data[0].peerconnection;
         this._emit("peerconnection", this, peerConnection);
-        peerConnection.addEventListener("track", (...event) => {
+        this._bindPeerConnection(peerConnection, "track", (...event) => {
           this._emit("peerconnection.add.track", this, ...event);
           this._updateStreams();
         });
-        peerConnection.addEventListener("remotestream", (...event) => {
+        this._bindPeerConnection(peerConnection, "remotestream", (...event) => {
           this._emit("peerconnection.remove.track", this, ...event);
           this._updateStreams();
         });
@@ -1524,6 +1712,147 @@ export default class {
   }
 
   /** Helper functions */
+
+  /**
+   * session.on(), recorded so _destroyEventBindings() can remove it again.
+   * The session is stored with each binding because _destroyCall() runs
+   * from inside the session's own "ended"/"failed" handlers and clears
+   * _session straight afterwards.
+   */
+  _bindSession(event, handler) {
+    const session = this._getSession();
+
+    if (!session) {
+      return;
+    }
+
+    if (!this._sessionEventBindings) {
+      this._sessionEventBindings = [];
+    }
+
+    this._sessionEventBindings.push({ session, event, handler });
+    session.on(event, handler);
+  }
+
+  /**
+   * peerConnection.addEventListener(), recorded so _destroyEventBindings()
+   * can remove it again.
+   */
+  _bindPeerConnection(peerConnection, event, handler) {
+    if (!this._peerConnectionEventBindings) {
+      this._peerConnectionEventBindings = [];
+    }
+
+    this._peerConnectionEventBindings.push({ peerConnection, event, handler });
+    peerConnection.addEventListener(event, handler);
+  }
+
+  /**
+   * Picks the caller identity out of the P-Asserted-Identity header(s) of an
+   * in-dialog UPDATE (sent e.g. on retrieving a call from park) and, if it
+   * differs from the current one, stores it as remoteIdentityOverride() and
+   * emits "remoteIdentity.updated".
+   *
+   * Every value is considered, in order - RFC 3325 allows one SIP and one
+   * tel URI, in separate headers or comma-separated in one - and the first
+   * that parses wins. An UPDATE with no usable value (a session refresh, for
+   * one) leaves any earlier override in place rather than clearing it.
+   */
+  _applyAssertedIdentity(request) {
+    if (!request || typeof request.getHeaders != "function") {
+      return;
+    }
+
+    const values = [];
+    request.getHeaders("P-Asserted-Identity").forEach((header) => {
+      values.push(...splitHeaderValues(header));
+    });
+
+    let identity = null;
+    for (let i = 0; i < values.length && !identity; i++) {
+      identity = parseAssertedIdentity(values[i]);
+    }
+
+    if (!identity) {
+      return;
+    }
+
+    const current = this._remoteIdentityOverride;
+    if (
+      current &&
+      current.uri_user == identity.uri_user &&
+      current.display_name == identity.display_name
+    ) {
+      return;
+    }
+
+    this._remoteIdentityOverride = identity;
+    this._emit("remoteIdentity.updated", this);
+
+    // Splits a header value on the commas between entries, ignoring commas
+    // inside a quoted display name or a <...> URI.
+    function splitHeaderValues(header) {
+      const parts = [];
+      let current = "";
+      let quoted = false;
+      let bracketed = false;
+
+      for (let i = 0; i < header.length; i++) {
+        const c = header[i];
+
+        if (quoted && c == "\\" && i + 1 < header.length) {
+          current += c + header[++i];
+          continue;
+        }
+
+        if (c == '"' && !bracketed) {
+          quoted = !quoted;
+        } else if (!quoted && c == "<") {
+          bracketed = true;
+        } else if (!quoted && c == ">") {
+          bracketed = false;
+        } else if (!quoted && !bracketed && c == ",") {
+          parts.push(current);
+          current = "";
+          continue;
+        }
+
+        current += c;
+      }
+
+      parts.push(current);
+
+      return parts.map((part) => part.trim()).filter((part) => part);
+    }
+
+    // name-addr or addr-spec, with a sip:, sips: or tel: URI.
+    function parseAssertedIdentity(value) {
+      const nameAddr = value.indexOf("<") == -1 ? "<" + value + ">" : value;
+
+      // JsSIP's grammar only knows SIP URIs.
+      const tel = nameAddr.match(
+        /^\s*(?:"((?:[^"\\]|\\.)*)"|([^<]*?))\s*<\s*tel:([^;>\s]+)[^>]*>/i
+      );
+      if (tel) {
+        const display_name = (
+          tel[1] !== undefined ? tel[1].replace(/\\(.)/g, "$1") : tel[2]
+        ).trim();
+
+        return { display_name: display_name || null, uri_user: tel[3] };
+      }
+
+      const parsed = JsSIP.NameAddrHeader.parse(nameAddr);
+      if (!parsed || !parsed.uri || !parsed.uri.user) {
+        return null;
+      }
+
+      return {
+        display_name: parsed.display_name || null,
+        uri_user: parsed.uri.user,
+      };
+    }
+  }
+
   _timeUpdate() {
     if (this._answerTime) {
       const duration = new Date() - this._answerTime;
@@ -1558,7 +1887,16 @@ export default class {
 
     this._destroyEventBindings();
 
+    this._destroyElementEventBindings();
+
     this._session = null;
+
+    // Describes the session that just ended - don't let it outlive it.
+    this._remoteIdentityOverride = null;
+
+    // Cleared after "terminated" so listeners can still see a pending
+    // attended transfer whose origin just died (lwpCallControl does).
+    this._attendedTransferPending = false;
   }
 
   _destroyEventBindings() {
@@ -1571,6 +1909,29 @@ export default class {
       document.removeEventListener(event, handler);
     });
     this._documentEventBindings = [];
+
+    (this._sessionEventBindings || []).forEach(({ session, event, handler }) => {
+      session.removeListener(event, handler);
+    });
+    this._sessionEventBindings = [];
+
+    (this._peerConnectionEventBindings || []).forEach(
+      ({ peerConnection, event, handler }) => {
+        peerConnection.removeEventListener(event, handler);
+      }
+    );
+    this._peerConnectionEventBindings = [];
+  }
+
+  // Separate from _destroyEventBindings(): these are registered by
+  // _initProperties(), before _initEventBindings() runs (and unbinds).
+  _destroyElementEventBindings() {
+    (this._elementEventBindings || []).forEach(
+      ({ element, eventName, handler }) => {
+        element.removeEventListener(eventName, handler);
+      }
+    );
+    this._elementEventBindings = [];
   }
 
   _getSession() {
